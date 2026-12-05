@@ -66,7 +66,7 @@ from typing import Any, Callable
 
 from . import vote as votes
 from . import wire
-from .identity import instant_iso
+from .identity import instant_iso, parse_instant_millis
 from .timesource import SYSTEM
 from .ttl import TtlFloor
 from .space import (COMPLETED, Contribution, Event, Motion, Space, TakeContext, Tagged, Template, WRITTEN,
@@ -467,6 +467,25 @@ class Bound:
         self.close()
 
 
+#: The tag that addresses a result to one call (SPEC §10.6, v0.1.39): a worker carries its input's onto the answer.
+REPLY_TAG = "aspace.reply"
+
+
+def _input_tags(space: Space, taken) -> dict:
+    """A taken entry's tags, read from the space's state of the entry."""
+    dto = space.peer.states.get(taken.entry_id) or {}
+    return dict((dto.get("record") or {}).get("tags") or {})
+
+
+def _with_reply(tags, reply):
+    """A result's tags with the input's reply tag, unless the handler set one."""
+    if reply is None:
+        return tags
+    merged = dict(tags or {})
+    merged.setdefault(REPLY_TAG, reply)
+    return merged
+
+
 class Binder:
     """Runs decorated agents over one peer. ``agent`` (an ``AgentIdentity``)
     makes every record the agent's own attested one; the peer-signed
@@ -639,15 +658,23 @@ class Binder:
 
     def _publish_card(self, name, spec, consumes, produces, bindings, actions, ui=None, threads=None) -> dict:
         now_ms = self.peer._now_ms()
-        issued = instant_iso(now_ms - now_ms % 1000)
+        issued_ms = now_ms - now_ms % 1000
         certificate = None
         agent_key = None
         local_name = name
         if self.agent is not None:
             # The card names the certified agent: its own name, as the Java binder does.
             agent_key = self.agent.public_raw
-            certificate = self.agent.certificate_covering(now_ms)
+            # A card's certificate must cover the card's own issue instant (SPEC §6.1). Whole seconds round down,
+            # so a certificate made earlier in this same second does not cover it: the card then carries the
+            # certificate's own instant, as the Ruby binder does. Java drops a card its certificate does not cover.
+            certificate = self.agent.certificate_covering(issued_ms)
+            if certificate is None:
+                certificate = self.agent.certificate_covering(now_ms)
+                if certificate is not None:
+                    issued_ms = parse_instant_millis(certificate["issued"])
             local_name = self.agent.agent_id.rsplit("/", 1)[-1]
+        issued = instant_iso(issued_ms)
         card = wire.agent_card(self.peer.group, self.peer.identity, local_name, issued, self.card_ttl,
                                spec.get("description") or "", list(spec.get("goals") or []),
                                list(dict.fromkeys(consumes)), list(dict.fromkeys(produces)), {}, bindings,
@@ -658,18 +685,20 @@ class Binder:
 
     # ---------------------------------------------------------------- loops
 
-    def _write_result(self, bound: Bound, result, meta, default_space: Space):
+    def _write_result(self, bound: Bound, result, meta, default_space: Space, reply: str | None = None):
         """The dispatch of a method's return (AgentBinder.dispatch): nothing for
         None; each element of a list or tuple on its own (the fork); a
         ``Motion`` proposed in its vote space; a ``Tagged`` written with its
-        tags; any other value written as the next entry."""
+        tags; any other value written as the next entry. Each entry written
+        carries the input's ``aspace.reply`` (SPEC §10.6, v0.1.39) unless the
+        handler tagged it itself."""
         if result is None:
             return None
         if isinstance(result, (list, tuple)):
             for element in result:
                 if isinstance(element, (list, tuple)):
                     raise ValueError(f"{bound.name} returned a fork inside a fork")
-                self._write_result(bound, element, meta, default_space)
+                self._write_result(bound, element, meta, default_space, reply)
             return None
         if isinstance(result, Motion):
             self._move(bound, result)
@@ -680,9 +709,11 @@ class Binder:
             self.aggregate.start(result.epoch_id, float(result.value), result.mode)
             return None
         target = self.space(meta["result_space"]) if meta.get("result_space") else default_space
-        if isinstance(result, Tagged):
-            return target.write(result.value, lease=meta.get("result_lease", "1h"), tags=result.tags)
-        return target.write(result, lease=meta.get("result_lease", "1h"))
+        value, tags = (result.value, result.tags) if isinstance(result, Tagged) else (result, None)
+        tags = _with_reply(tags, reply)
+        if tags:
+            return target.write(value, lease=meta.get("result_lease", "1h"), tags=tags)
+        return target.write(value, lease=meta.get("result_lease", "1h"))
 
     def _move(self, bound: Bound, motion: Motion) -> None:
         space = motion.space or self.vote_space
@@ -753,15 +784,20 @@ class Binder:
                     # the handler worked): the result is late, written nowhere, and counted (C05).
                     continue
                 try:
+                    # the answer carries its input's aspace.reply (SPEC §10.6, v0.1.39)
+                    reply = _input_tags(space, taken).get(REPLY_TAG)
                     if result is None or isinstance(result, (Motion, Contribution, list, tuple)) or meta.get("result_space"):
                         # The take is finished first: a failed open or fork cannot
                         # make a completed task reappear (ISSUE-Motion FR-4).
                         taken.complete(None)
-                        self._write_result(bound, result, meta, space)
-                    elif isinstance(result, Tagged):
-                        taken.complete(result.value, lease=meta.get("result_lease", "1h"), tags=result.tags)
+                        self._write_result(bound, result, meta, space, reply)
                     else:
-                        taken.complete(result, lease=meta.get("result_lease", "1h"))
+                        value, tags = (result.value, result.tags) if isinstance(result, Tagged) else (result, None)
+                        tags = _with_reply(tags, reply)
+                        if tags:
+                            taken.complete(value, lease=meta.get("result_lease", "1h"), tags=tags)
+                        else:
+                            taken.complete(value, lease=meta.get("result_lease", "1h"))
                 except Exception:
                     pass
 

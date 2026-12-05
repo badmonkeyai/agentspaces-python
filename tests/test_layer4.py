@@ -208,6 +208,41 @@ def test_semantic_queries_rank_cards_locally_and_fetch_them_remotely():
 
 # -------------------------------------------------------------------- remote
 
+def test_a_card_is_never_issued_before_its_agents_certificate():
+    """SPEC §6.1: a card's certificate covers the card's issue instant. A card published in the same second as its
+    agent's certificate takes the certificate's instant instead of the second rounded down (Java drops it otherwise)."""
+    from agentspaces.identity import parse_instant_millis
+    a, _ = _fleet()
+    agent = a.identity.renewing_subordinate("researcher", "PT24H")
+    bound = Binder(a, agent=agent).bind(Researcher())
+    try:
+        card = bound.card
+        assert parse_instant_millis(card["issued"]) >= parse_instant_millis(card["agentCertificate"]["issued"])
+    finally:
+        bound.close()
+
+
+def test_a_workers_answer_carries_its_inputs_reply_tag():
+    """SPEC §10.6, v0.1.39: the binder writes the input's aspace.reply onto the answer; an untagged input's answer
+    carries none."""
+    a, b = _fleet()
+    bound = Binder(a).bind(Researcher())
+    try:
+        tasks = Space(b, "tasks")
+        tasks.write(Task("tagged", 1), lease="1m", tags={"aspace.reply": "call-7"})
+        tasks.write(Task("plain", 1), lease="1m")
+        deadline = time.monotonic() + 15
+        found = {}
+        while len(found) < 2 and time.monotonic() < deadline:
+            b.pull_space("tasks")
+            found = {e.value.topic: e.tags for e in tasks.entries(Template(Finding), 10)}
+            time.sleep(0.1)
+        assert found["tagged"].get("aspace.reply") == "call-7"
+        assert "aspace.reply" not in found["plain"]
+    finally:
+        bound.close()
+
+
 def test_a_remote_action_from_a_card_is_invoked_through_the_task_space():
     a, b = _fleet()
     researcher = Researcher()
@@ -223,6 +258,73 @@ def test_a_remote_action_from_a_card_is_invoked_through_the_task_space():
         assert invoke(b, found[0], Task("raft", 1), result_type=Finding, timeout_seconds=15) == Finding("raft", "researched raft")
     finally:
         bound.close()
+
+
+
+class _Cards:
+    """A peer whose cache holds the given cards, for listing tests."""
+
+    def __init__(self, cards):
+        self._cards = cards
+
+    def cards(self):
+        return self._cards
+
+
+def test_an_addressed_action_is_listed_with_its_tag_and_unservable_kinds_are_skipped():
+    """SAA-C-10 (srad/agentspaces-springai-agent.md): an ``embabel-action`` that names its space is invocable, under
+    the tag ``aspace.action=<agent>.<action>`` (SPEC §10.6); one without a space, and a ``local`` action, are not."""
+    card = {"agent": "zPeer/desk", "description": "The disruption desk", "actions": [
+        {"name": "rebook", "kind": "embabel-action", "space": "desk",
+         "consumes": ["com.acme.Task#v1"], "produces": ["com.acme.Finding#v1"]},
+        {"name": "triage(Task)", "kind": "embabel-action", "space": "desk",
+         "consumes": ["com.acme.Task#v1"], "produces": ["com.acme.Report#v1"]},
+        {"name": "unplaced", "kind": "embabel-action",
+         "consumes": ["com.acme.Task#v1"], "produces": ["com.acme.Finding#v1"]},
+        {"name": "plan", "kind": "local", "space": "desk",
+         "consumes": ["com.acme.Task#v1"], "produces": ["com.acme.Finding#v1"]},
+        {"name": "research", "kind": "take", "space": "tasks",
+         "consumes": ["com.acme.Task#v1"], "produces": ["com.acme.Finding#v1"]},
+    ]}
+    found = {a.name: a for a in actions(_Cards([card]))}
+    assert sorted(found) == ["rebook", "research", "triage(Task)"]
+    assert found["rebook"].tags == {"aspace.action": "desk.rebook"}
+    assert found["triage(Task)"].tags == {"aspace.action": "desk.triage"}
+    assert found["research"].tags == {}
+
+
+def _answer_once(space, template, answer, decoy=None, seen=None):
+    """A worker for one entry: takes it, optionally writes a decoy answer tagged for another call, then answers
+    with this call's reply tag copied, as a served agent does. The input's tags go into ``seen``."""
+    taken = space.take(template, lease="1m", timeout="15s")
+    tags = next(e.tags for e in space.entries(Template(Task), 100) if e.entry_id == taken.entry_id)
+    if seen is not None:
+        seen.update(tags)
+    if decoy is not None:
+        space.write(decoy, lease="1m", tags={"aspace.reply": "someone-else"})
+    space.complete(taken, answer(taken.value), lease="1m", tags={"aspace.reply": tags["aspace.reply"]})
+
+
+def test_an_addressed_action_is_invoked_under_its_tag_and_answered_by_reply_tag():
+    """SAA-C-10: the input carries the address and a reply tag; only the addressed worker claims it, and a result
+    tagged for another call is never taken even when its shared fields match."""
+    a, b = _fleet()
+    tasks = Space(a, "desk")
+    seen = {}
+    # The addressed worker claims only entries tagged for desk.rebook.
+    worker = threading.Thread(target=_answer_once, args=(
+        tasks, Template(Task, tags={"aspace.action": "desk.rebook"}),
+        lambda t: Finding(t.topic, "rebooked " + t.topic), Finding("storm", "decoy"), seen))
+    worker.start()
+    action = actions(_Cards([{"agent": "zPeer/desk", "description": "", "actions": [
+        {"name": "rebook", "kind": "embabel-action", "space": "desk",
+         "consumes": ["com.acme.Task#v1"], "produces": ["com.acme.Finding#v1"]}]}]))[0]
+    assert invoke(b, action, Task("storm", 1), result_type=Finding, timeout_seconds=15) == \
+        Finding("storm", "rebooked storm")
+    worker.join(timeout=15)
+    assert not worker.is_alive()
+    # The input names the calling peer, so only it may cancel or answer the run it starts.
+    assert seen["aspace.caller-peer"] == b.identity.peer_id
 
 
 # ------------------------------------------------------------ the decorator

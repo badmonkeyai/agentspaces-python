@@ -14,17 +14,36 @@
 """Remote actions (RemoteActions, RemoteAction) from Python: the actions the
 fleet's AgentCards declare, each a take binding (a task space and the
 schema it consumes and produces), invoked by writing the input into the
-task space and awaiting the correlated result."""
+task space and awaiting the correlated result.
+
+Two kinds are invoked here (SPEC §10.6): a ``take``, written untagged, and an
+``embabel-action`` that names its space, an addressed take written with the
+tag ``aspace.action=<agent>.<action>`` so only the addressed action claims it.
+Every input also carries ``aspace.reply=<uuid>``; a result that carries a reply
+tag answers this call only when the tag is this call's, and a result without
+one (a worker that copies no tags) is matched by shared fields, as before. It
+carries ``aspace.caller-peer=<this peer's id>`` too: a served Spring AI Agent
+takes cancels and answers for the run only from that peer or its own replicas."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, field
 
 from ..space import Space, Template, to_payload
 from ..timesource import SYSTEM
 
 #: How often, at most, an invoke pulls the result space while it waits: the take's settle window.
 PULL_EVERY_S = 0.6
+
+#: The kinds an input entry invokes here (SPEC §10.6).
+TAKE = "take"
+EMBABEL_ACTION = "embabel-action"
+#: The reserved tag that addresses an implied take, and the tag that addresses a result to one call.
+ACTION_TAG = "aspace.action"
+REPLY_TAG = "aspace.reply"
+#: The tag naming the calling peer: only it (or the serving's replicas) may cancel or answer the run it starts.
+CALLER_PEER_TAG = "aspace.caller-peer"
 
 
 @dataclass(frozen=True)
@@ -35,6 +54,8 @@ class RemoteAction:
     consumes: str
     produces: str
     space: str
+    #: The tags every input of this action carries: the address of an implied take, else none.
+    tags: dict = field(default_factory=dict)
 
     @property
     def agent(self) -> str:
@@ -42,18 +63,21 @@ class RemoteAction:
 
 
 def actions(peer) -> list[RemoteAction]:
-    """Every invocable action the cached cards declare: a declared ``take``
-    action with one consumed and one produced schema and a space, or, for a
-    card without declared actions, each (consumes, produces, binding) pair."""
+    """Every invocable action the cached cards declare: a declared ``take``, or
+    an ``embabel-action`` that names its space, with one consumed and one
+    produced schema and a space; or, for a card without declared actions,
+    each (consumes, produces, binding) pair."""
     found = []
     for card in peer.cards():
         declared = card.get("actions") or []
         if declared:
             for a in declared:
-                if a.get("kind") == "take" and a.get("space") and len(a.get("consumes") or []) == 1 \
+                kind = a.get("kind")
+                if kind in (TAKE, EMBABEL_ACTION) and a.get("space") and len(a.get("consumes") or []) == 1 \
                         and len(a.get("produces") or []) == 1:
                     found.append(RemoteAction(card, a["name"], a.get("description") or card.get("description", ""),
-                                              a["consumes"][0], a["produces"][0], a["space"]))
+                                              a["consumes"][0], a["produces"][0], a["space"],
+                                              address_tags(card, a["name"]) if kind == EMBABEL_ACTION else {}))
             continue
         bindings = card.get("spaceBindings") or {}
         for consumed in card.get("consumes") or []:
@@ -65,6 +89,13 @@ def actions(peer) -> list[RemoteAction]:
     return found
 
 
+def address_tags(card: dict, action_name: str) -> dict:
+    """The tag an addressed take claims (SPEC §10.6): ``aspace.action=<agent>.<action>``, the agent's local name
+    and the action's name without an overload suffix, as the Java and Rust registries write it."""
+    local = card["agent"].rsplit("/", 1)[-1]
+    return {ACTION_TAG: f"{local}.{action_name.split('(', 1)[0]}"}
+
+
 def shared_fields(input_payload: dict, candidate: dict) -> bool:
     """Correlation.sharedFields: every field both carry is equal."""
     return all(candidate.get(k) == v for k, v in input_payload.items() if k in candidate)
@@ -72,16 +103,22 @@ def shared_fields(input_payload: dict, candidate: dict) -> bool:
 
 def invoke(peer, action: RemoteAction, value, result_type=None, timeout_seconds: float = 30.0,
            result_space: str | None = None, lease="10m", agent=None, agent_name: str = "python"):
-    """Writes ``value`` into the action's task space and awaits the first
-    result (of the produced schema, decoded as ``result_type`` when given)
-    not present before the write whose shared fields match; None at the
-    timeout."""
+    """Writes ``value`` into the action's task space, with the action's address
+    tags and a reply tag, and awaits the first result (of the produced schema,
+    decoded as ``result_type`` when given) not present before the write that
+    carries this call's reply tag, or carries none and matches on shared
+    fields; None at the timeout."""
     task_space = Space(peer, action.space, agent=agent, agent_name=agent_name)
     results = Space(peer, result_space or action.space, agent=agent, agent_name=agent_name)
     template = Template(result_type or action.produces)
     input_payload = to_payload(value)
     baseline = {e.entry_id for e in results.entries(template, 1_000)}
-    task_space.write(value, lease=lease)
+    reply = uuid.uuid4().hex
+    tags = {**action.tags, REPLY_TAG: reply}
+    caller = getattr(getattr(peer, "identity", None), "peer_id", None)
+    if caller:
+        tags[CALLER_PEER_TAG] = caller
+    task_space.write(value, lease=lease, tags=tags)
     # A local period on the peer's monotonic clock, woken by each fold and pulling the result space
     # at most once per settle window (SPEC v0.1.36 §9.5; JS-V-02), where it polled every 100 ms on
     # the wall clock and pulled on every poll.
@@ -92,6 +129,11 @@ def invoke(peer, action: RemoteAction, value, result_type=None, timeout_seconds:
         for e in results.entries(template, 1_000):
             if e.entry_id in baseline:
                 continue
+            tagged = (e.tags or {}).get(REPLY_TAG)
+            if tagged is not None:
+                if tagged == reply:
+                    return e.value
+                continue  # another call's answer
             payload = to_payload(e.value) if not isinstance(e.value, dict) else e.value
             if shared_fields(input_payload, payload):
                 return e.value
