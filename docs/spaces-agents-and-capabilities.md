@@ -7,6 +7,10 @@ Written for: Python developers who build with agentspaces-client.
 - [Application cards: origin, formats, and the spill](#application-cards-origin-formats-and-the-spill)
 - [Values that change: persistent data trees](#values-that-change-persistent-data-trees)
   - [PDT 2: feature level 2](#pdt-2-feature-level-2)
+- [The fleet model service and the session log](#the-fleet-model-service-and-the-session-log)
+  - [Call a model](#call-a-model)
+  - [Keep a conversation](#keep-a-conversation)
+  - [Serve a model](#serve-a-model)
 <!-- /toc -->
 
 The same AgentSpace and the same capability services the Java annotations
@@ -342,3 +346,113 @@ sends a level-2 form only to a member whose advertisement carries level 2.
 - `Pdt(..., push=True)` takes pushed deltas from `pdt:<space>:<name>`.
 - `content_store.Stores` reads `content-store` cards and writes `SignedPin`
   entries (`store_for`, `receipts`).
+
+## The fleet model service and the session log
+
+A Python peer calls a model another peer serves, keeps a conversation that
+Spring AI and LangChain4j workers read and continue, and serves a model of its
+own to the fleet (`srad/model-wire-clients.md`). The records are the Java
+`agentspaces-model-wire` records as `@entry` dataclasses
+(`agentspaces/model_wire.py`), field for field, so the bytes are the bytes
+Java writes; `tests/test_model_wire.py` checks every vector of
+`wire-golden.properties`. Messages are dicts: a string is a user line, and a
+reply is a message dict, so it goes back into the next call as it came, with
+its reasoning and the provider's signature unchanged.
+
+### Call a model
+
+```python
+from agentspaces.models import Models, ModelError
+
+models = Models(peer)                         # space "model-requests", requester = this peer's id
+reply = models.chat("thinker", ["Which way to Basel?"], {"temperature": 0.2},
+                    [{"name": "trains", "description": "Finds trains", "schema": {"type": "object"}}])
+reply["text"], reply["reasoning"], reply["tool_calls"], reply["usage"], reply["served_by"]
+models.chat("thinker", ["Which way to Basel?", reply, "And after that?"])
+
+with models.stream("thinker", ["Tell me the way"]) as stream:
+    for delta in stream:                      # Delta("text" | "reasoning" | "restart", text, attempt)
+        print(delta.text, end="")
+    reply = stream.result()
+```
+
+A call writes a `ModelRequest` (leased for the timeout plus 30 s) and takes
+the first `ModelResponse` for its request id from a trusted issuer. A
+notification delivers the answer, and a read-through poll backs it up. The
+caller then retires the answer with a take. A server's error raises
+`ModelError`, and so does a timeout. `Models(peer, trust=lambda issuer, model:
+...)` decides whose answers count. By default any member of the group counts,
+as Java's dev-profile `Authorizer` decides. A stream orders the chunks by
+`seq`. When a higher attempt appears, the server died and another took the
+request: the stream delivers a `restart` delta and starts over, so drop
+whatever you showed of the earlier attempt. `cancel()`, leaving the `with`
+block early, or the timeout writes a `ModelCancel`, which the server stops on.
+The caller runs any tools a reply asks for.
+
+### Keep a conversation
+
+```python
+from agentspaces.sessions import Sessions
+
+sessions = Sessions(peer, agent="analyst")    # space "conversations", TTL 24 h
+sessions.append("trip-42", ["Which way to Basel?"])            # answers the seqs, here [1]
+reply = sessions.turn("trip-42", "thinker", ["And after that?"])  # history + the line to the model; both appended
+sessions.messages("trip-42")                  # the active view, as message dicts
+sessions.events("trip-42")                    # every SessionEventRecord, in seq order
+sessions.delete("trip-42")
+```
+
+An append works under the `SessionLock`, as `SpaceSessionStore` and
+`SpaceSessionRepository` do:
+
+1. The first append creates the session: a `SessionRecord` and a
+   `SessionLock(id, 0, 0)`.
+2. The append takes the lock, waiting up to 10 s.
+3. It writes one `MESSAGE` event per message, with the next `seq` and one new
+   `version` for the whole append.
+4. It completes the lock with the new head. Every write is leased for the
+   record's time left plus a minute.
+
+`messages` reads what the Java stores read: the events after the newest
+`COMPACTION`, plus the events that boundary pins, summarises or preserves.
+`turn` answers the reply with `seqs`, the log positions it took.
+
+### Serve a model
+
+```python
+from agentspaces.model_server import ModelServer
+
+def thinker(messages, options, tools):
+    return {"text": "Take the ICE 578", "usage": (3, 5, 8),
+            "parts": [{"kind": "reasoning", "text": "rail is faster",
+                       "payload": {"provider": "local", "kind": "signature", "data": "..."}}]}
+
+server = ModelServer(peer, {"thinker": thinker}).start()   # ... server.stop()
+```
+
+A model function can answer in three ways:
+
+- a string, the reply's text;
+- a dict with `text`, `tool_calls`, `parts` or `reasoning`, `usage` and
+  `finish_reason`;
+- an iterable of deltas, each a string or such a dict, where `thinking` is a
+  reasoning delta.
+
+A streamed request calls the function's `stream` attribute when it has one.
+The server:
+
+- takes the requests whose `model` it serves, and renews each take at a third
+  of its lease;
+- writes a `ModelAttempt` with the next attempt number;
+- streams `ModelChunk`s, one per delta, from `seq` 0, the last with `last` and
+  the usage, and stops between deltas on a `ModelCancel`;
+- completes the take with the whole `ModelResponse` (leased for 2 min), or
+  with an error response that names the failure.
+
+A request that names no model goes to `default_model`, which is the first
+model unless you pass `None`. A server never runs tools.
+
+`tools/model_wire_peer.py <seed host:port> <founding>` is the peer the
+cross-language test `ModelWireAcrossLanguagesTest` drives (§4 of the design).
+It serves `python-thinker` and answers one JSON line per command (`chat`,
+`stream`, `turn`, `read`, `quit`).

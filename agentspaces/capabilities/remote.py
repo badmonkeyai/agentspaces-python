@@ -30,7 +30,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 
-from ..space import Space, Template, to_payload
+from ..space import Space, Template, entry, to_payload
 from ..timesource import SYSTEM
 
 #: How often, at most, an invoke pulls the result space while it waits: the take's settle window.
@@ -44,6 +44,26 @@ ACTION_TAG = "aspace.action"
 REPLY_TAG = "aspace.reply"
 #: The tag naming the calling peer: only it (or the serving's replicas) may cancel or answer the run it starts.
 CALLER_PEER_TAG = "aspace.caller-peer"
+
+
+@entry("ai.badmonkey.agentspaces.agent.remote.Refused#v1")
+@dataclass
+class Refused:
+    """A worker's answer to a call whose result its rule gate refused where it would be written (SPEC §10.6, refused
+    calls): the take is finished, so the call is not retried. ``kind`` is the gate's decision kind."""
+    v: int = 1
+    unit: str = ""
+    key: str = ""
+    kind: str = ""
+    reason: str = ""
+
+
+class RemoteRefused(Exception):
+    """The call was answered with :class:`Refused`: the worker's rule gate refused its result."""
+
+    def __init__(self, refused: Refused):
+        super().__init__(f"refused ({refused.kind}): {refused.reason}")
+        self.refused = refused
 
 
 @dataclass(frozen=True)
@@ -107,7 +127,7 @@ def invoke(peer, action: RemoteAction, value, result_type=None, timeout_seconds:
     tags and a reply tag, and awaits the first result (of the produced schema,
     decoded as ``result_type`` when given) not present before the write that
     carries this call's reply tag, or carries none and matches on shared
-    fields; None at the timeout."""
+    fields; None at the timeout. Raises :class:`RemoteRefused` when the worker answers :class:`Refused`."""
     task_space = Space(peer, action.space, agent=agent, agent_name=agent_name)
     results = Space(peer, result_space or action.space, agent=agent, agent_name=agent_name)
     template = Template(result_type or action.produces)
@@ -126,6 +146,10 @@ def invoke(peer, action: RemoteAction, value, result_type=None, timeout_seconds:
     deadline = source.monotonic() + timeout_seconds
     while True:
         seen = peer.fold_count
+        # a refusal under this call's reply tag ends the call at once (SPEC §10.6, refused calls)
+        for e in results.entries(Template(Refused), 100):
+            if (e.tags or {}).get(REPLY_TAG) == reply:
+                raise RemoteRefused(e.value)
         for e in results.entries(template, 1_000):
             if e.entry_id in baseline:
                 continue

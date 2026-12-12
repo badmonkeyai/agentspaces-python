@@ -477,12 +477,24 @@ def _input_tags(space: Space, taken) -> dict:
     return dict((dto.get("record") or {}).get("tags") or {})
 
 
+#: The input tags a worker carries onto its answer (SPEC §10.6): the reply tag, and the step tags a resumed caller
+#: finds an earlier attempt's answer by (srad/springai-callback-updates.md SCU-S-10).
+CARRIED_TAGS = (REPLY_TAG, "aspace.correlation", "aspace.input")
+
+
+def _carried(input_tags) -> dict | None:
+    """The input's tags its answer carries, or None when it has none."""
+    carried = {k: v for k, v in (input_tags or {}).items() if k in CARRIED_TAGS and v is not None}
+    return carried or None
+
+
 def _with_reply(tags, reply):
-    """A result's tags with the input's reply tag, unless the handler set one."""
-    if reply is None:
+    """A result's tags with the input's carried tags (``reply``, from ``_carried``), unless the handler set them."""
+    if not reply:
         return tags
     merged = dict(tags or {})
-    merged.setdefault(REPLY_TAG, reply)
+    for key, value in reply.items():
+        merged.setdefault(key, value)
     return merged
 
 
@@ -685,7 +697,7 @@ class Binder:
 
     # ---------------------------------------------------------------- loops
 
-    def _write_result(self, bound: Bound, result, meta, default_space: Space, reply: str | None = None):
+    def _write_result(self, bound: Bound, result, meta, default_space: Space, reply: dict | None = None):
         """The dispatch of a method's return (AgentBinder.dispatch): nothing for
         None; each element of a list or tuple on its own (the fork); a
         ``Motion`` proposed in its vote space; a ``Tagged`` written with its
@@ -784,8 +796,8 @@ class Binder:
                     # the handler worked): the result is late, written nowhere, and counted (C05).
                     continue
                 try:
-                    # the answer carries its input's aspace.reply (SPEC §10.6, v0.1.39)
-                    reply = _input_tags(space, taken).get(REPLY_TAG)
+                    # the answer carries its input's aspace.reply and step tags (SPEC §10.6, v0.1.39)
+                    reply = _carried(_input_tags(space, taken))
                     if result is None or isinstance(result, (Motion, Contribution, list, tuple)) or meta.get("result_space"):
                         # The take is finished first: a failed open or fork cannot
                         # make a completed task reappear (ISSUE-Motion FR-4).

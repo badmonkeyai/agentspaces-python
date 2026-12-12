@@ -229,7 +229,9 @@ def test_a_workers_answer_carries_its_inputs_reply_tag():
     bound = Binder(a).bind(Researcher())
     try:
         tasks = Space(b, "tasks")
-        tasks.write(Task("tagged", 1), lease="1m", tags={"aspace.reply": "call-7"})
+        tasks.write(Task("tagged", 1), lease="1m", tags={"aspace.reply": "call-7",
+                                                         "aspace.correlation": "desk:e-1/desk/research/1",
+                                                         "aspace.input": "abc123"})
         tasks.write(Task("plain", 1), lease="1m")
         deadline = time.monotonic() + 15
         found = {}
@@ -238,7 +240,11 @@ def test_a_workers_answer_carries_its_inputs_reply_tag():
             found = {e.value.topic: e.tags for e in tasks.entries(Template(Finding), 10)}
             time.sleep(0.1)
         assert found["tagged"].get("aspace.reply") == "call-7"
+        # the step tags ride along (SPEC §10.6 step tags; SCU-S-10)
+        assert found["tagged"].get("aspace.correlation") == "desk:e-1/desk/research/1"
+        assert found["tagged"].get("aspace.input") == "abc123"
         assert "aspace.reply" not in found["plain"]
+        assert "aspace.correlation" not in found["plain"]
     finally:
         bound.close()
 
@@ -325,6 +331,35 @@ def test_an_addressed_action_is_invoked_under_its_tag_and_answered_by_reply_tag(
     assert not worker.is_alive()
     # The input names the calling peer, so only it may cancel or answer the run it starts.
     assert seen["aspace.caller-peer"] == b.identity.peer_id
+
+
+def test_a_refused_call_fails_at_once_with_the_refusal():
+    """SPEC §10.6, refused calls: a worker whose rule gate refused its result answers Refused under the call's reply
+    tag; the invoker raises RemoteRefused at once instead of waiting out its timeout."""
+    from agentspaces.capabilities.remote import Refused, RemoteRefused
+    a, b = _fleet()
+    tasks = Space(a, "desk")
+
+    def refuse():
+        taken = tasks.take(Template(Task), lease="1m", timeout="15s")
+        reply = tasks.peer.states[taken.entry_id]["record"]["tags"]["aspace.reply"]
+        taken.complete(Refused(1, "r1", "storm", "approval-mismatch", "the approval was for another entry"),
+                       tags={"aspace.reply": reply})
+
+    worker = threading.Thread(target=refuse)
+    worker.start()
+    action = actions(_Cards([{"agent": "zPeer/desk", "description": "", "actions": [
+        {"name": "rebook", "kind": "take", "space": "desk",
+         "consumes": ["com.acme.Task#v1"], "produces": ["com.acme.Finding#v1"]}]}]))[0]
+    started = time.monotonic()
+    try:
+        invoke(b, action, Task("storm", 1), result_type=Finding, timeout_seconds=20)
+        raise AssertionError("the refused call returned")
+    except RemoteRefused as e:
+        assert e.refused.kind == "approval-mismatch"
+        assert e.refused.unit == "r1"
+    assert time.monotonic() - started < 15, "failed at once, not at the 20 s timeout"
+    worker.join(timeout=15)
 
 
 # ------------------------------------------------------------ the decorator

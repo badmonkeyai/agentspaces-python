@@ -1058,7 +1058,12 @@ class Trees:
         f.wait(timeout if timeout is not None else self.load_timeout)
         data = self.store.get(cid)
         if data is None:
-            raise nodes.NodeUnavailable(cid, list(f.sources), f"node {cid} could not be fetched: {f.failure or 'timed out'}"
+            # the caller gives up here, and its backoff decides when to ask again: the batch ends with the wait rather
+            # than stay under way until its own tick finds it stalled (before 2026-12-12 a load that timed out under a
+            # stalled tick left its batch under way for as long, example 33's treeFetchesActive 8)
+            failure = f.failure or "timed out"
+            f.cancel()
+            raise nodes.NodeUnavailable(cid, list(f.sources), f"node {cid} could not be fetched: {failure}"
                                         f" (sources tried: {list(f.sources)})")
         return data
 
@@ -1198,6 +1203,9 @@ class Trees:
         self.send(sender, swarm.reject(root, TREE_INDEX, reason))
 
     def _may_serve(self, sender: str, root: str) -> bool:
+        serves = getattr(self.peer, "serves_payload", None)
+        if serves is not None and not serves(sender, root):
+            return False  # D29d (SPEC §7.5a): a tree root a closed space references goes only to its readers
         if self.may_serve is not None:
             try:
                 if not self.may_serve(sender, root):

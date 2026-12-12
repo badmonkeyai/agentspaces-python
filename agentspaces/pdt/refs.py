@@ -79,6 +79,9 @@ RETRY_BASE_S = 1.0
 UNLOADABLE_BACKOFF = 4
 #: The vg nodes whose failed fetch a ref remembers for its backoff, at most (swarm retries).
 CHAIN_MISSES_KEPT = 1024
+#: The versions a reader keeps per ref, the eldest leaving first, as Java's ``Refs.KNOWN_CAPACITY`` bounds them; and the
+#: incomplete roots whose first missing node it remembers (``Ref.held``).
+KNOWN_CAPACITY = 4096
 #: The grace before a writer cancels its own superseded head: two gossip rounds, as Java's ``Refs.CANCEL_GRACE_MILLIS``
 #: (PD-R-03; PDT 2 phase 7, P2-X-05).
 CANCEL_GRACE_MS = 2_000
@@ -371,6 +374,31 @@ def heads_among(entries: list[Head]) -> list[Head]:
     return sorted(by_root.values(), key=Head.order)
 
 
+class _ChainReader:
+    """Where one merge's base walks get the vg nodes the store lacks, as Java's ``Refs.ChainReader``: ``sources`` the
+    peers a fetch prefers (None for a reader of the store alone, as the tick walks), and, once one fetch failed,
+    ``failed``, after which the walks fetch nothing more and leave each missing node out at once, starting its backoff.
+    A walk with no reachable holder so costs one load timeout at most (P2-V-02; swarm retries, ROBUSTNESS.md §10.2).
+    Before 2026-12-12 each missing node cost its own load timeout, one after the other, while the read held the ref:
+    four missing nodes held a read a minute and stalled the tick behind it (example 33, core gate 3)."""
+
+    def __init__(self, sources: list[str] | None):
+        self.sources = None if sources is None else list(sources)
+        self.failed = False
+
+    @staticmethod
+    def of(sources) -> "_ChainReader":
+        return sources if isinstance(sources, _ChainReader) else _ChainReader(sources)
+
+    def read(self, node: VgNode) -> None:
+        """A vg node read names its writer, who holds the vg nodes it linked: a source for the rest of the walks."""
+        if self.sources is None:
+            return
+        writer = str(node.issuer).split("/", 1)[0]
+        if writer and writer not in self.sources:
+            self.sources.append(writer)
+
+
 # ------------------------------------------------------------------ kinds
 
 class _Kind:
@@ -422,10 +450,20 @@ class Ref:
         #: the grace gives one root two entries.
         self.own: dict[str, dict] = {}
         self.last_heads: list[Head] = []
+        #: The last heads a read found loaded, which a read answers while every live version is still loading.
+        self.loaded_heads: list[Head] = []
+        #: Full follow (PD-X-07): the head entries whose inline delta the tick has offered the store, and the peer's
+        #: fold count and whether a live head still waited for a fetch when the tick last looked.
+        self.followed: set[str] = set()
+        self._follow_folds = None
+        self._follow_waiting = False
         self.watchers: list[Callable] = []
         self.conflict_listeners: list[Callable] = []
         self.delivered_roots: tuple = ()
         self.complete_roots: set[str] = set()
+        #: A node each incomplete root was found to lack: while the store still lacks it the root is incomplete, so a
+        #: tick that asks again walks nothing (at most KNOWN_CAPACITY roots, the eldest leaving first).
+        self.gaps: dict[str, str] = {}
         self.held_roots_cache: dict[str, bool] = {}
         self.deltas_inline = 0
         self.deltas_fetched = 0
@@ -458,16 +496,28 @@ class Ref:
             return True
         if self.pdt.follow == FOLLOW_LAZY:
             return self.store.has(root)
-        if self.store.complete(root):
+        gap = self.gaps.get(root)
+        if gap is not None and not self.store.has(gap):
+            return False  # a node the root links is still missing: no walk needed (nodes never change under a CID)
+        missing = self.store.missing(root)
+        if not missing:
+            self.gaps.pop(root, None)
             self.complete_roots.add(root)
             return True
+        self.gaps.pop(root, None)
+        self.gaps[root] = next(iter(missing))
+        while len(self.gaps) > KNOWN_CAPACITY:
+            del self.gaps[next(iter(self.gaps))]
         return False
 
     def _live_entries(self) -> list[Head]:
         """The live entries of the name as heads, recording each among the known versions. An
         entry whose PRef does not decode, breaks a bound, or names another ref or kind is
         ignored and counted once in headsIgnored, as Refs.java's toHead counts it; the ignored
-        entries are remembered only while they are live (HLC round six, 2026-11-08, R1, R3)."""
+        entries are remembered only while they are live (HLC round six, 2026-11-08, R1, R3). The
+        inline deltas of the heads that folded since the last look are offered to the store first,
+        live or not (``_offer_inline``)."""
+        self._offer_inline()
         peer, space = self.pdt.peer, self.pdt.space
         space_id = space._space_id()
         now = peer._now_ms()
@@ -493,22 +543,28 @@ class Ref:
                     or value["kind"] != self.kind.name):
                 self._ignore(entry_id)
                 continue
-            issued, issuer = head_order(record.get("issued"), str(record.get("issuer")), value.get("attrs") or {}, now)
-            head = Head(value["root"], tuple(value["base"]), value["seq"], value["size"], value["kind"],
-                        value["mode"], issuer, issued, entry_id, expires_at, push.announced(value.get("attrs")))
-            self._know(head)
-            vg = ancestry_cid(value)
-            if vg is not None:
-                self.ancestry.setdefault(head.root, vg)
-            claim = claim_of(value.get("attrs"))
-            if claim is not None:
-                self.claims.setdefault(head.root, claim)
+            head = self._version_of(entry_id, record, value, expires_at, now)
             if value.get("nodes") and not self.held(head.root) and head.entry_id not in self.ignored:
                 self._apply_inline(head.root, value["nodes"])
             live.append(head)
         self.ignored.intersection_update(ids)
         self.late = {note for note in self.late if note[0] in ids}
         return live
+
+    def _version_of(self, entry_id: str, record: dict, value: dict, expires_at: int, now: int) -> Head:
+        """The head an entry's PRef gives, recorded among the known versions with its vg node and blob claim, as
+        Refs.java's toHead records it."""
+        issued, issuer = head_order(record.get("issued"), str(record.get("issuer")), value.get("attrs") or {}, now)
+        head = Head(value["root"], tuple(value["base"]), value["seq"], value["size"], value["kind"],
+                    value["mode"], issuer, issued, entry_id, expires_at, push.announced(value.get("attrs")))
+        self._know(head)
+        vg = ancestry_cid(value)
+        if vg is not None:
+            self.ancestry.setdefault(head.root, vg)
+        claim = claim_of(value.get("attrs"))
+        if claim is not None:
+            self.claims.setdefault(head.root, claim)
+        return head
 
     def _ignore(self, entry_id: str) -> None:
         if entry_id not in self.ignored:
@@ -525,6 +581,8 @@ class Ref:
         known = self.known.get(head.root)
         if known is None:
             self.known[head.root] = head
+            while len(self.known) > KNOWN_CAPACITY:
+                del self.known[next(iter(self.known))]
             return
         newer = head.seq > known.seq
         first, then = (head.base, known.base) if newer else (known.base, head.base)
@@ -561,6 +619,10 @@ class Ref:
             self.deltas_inline += 1
 
     def _loadable(self, heads: list[Head], wait: bool) -> list[Head]:
+        # a fetch that failed since the last look starts its backoff before any fetch starts, as Java's loadable marks
+        # the root unloadable before it starts another: before 2026-12-11 a read replaced the failed fetch at once, so
+        # its failure was never counted and a read retried with no backoff
+        self._settle_fetches()
         waiting, pushing = [], []
         lazy_late = set()
         for h in heads:
@@ -650,7 +712,7 @@ class Ref:
         if retry is not None or others_first:
             others = [x.get("holder") for x in self.pdt.trees.holders(h.root) if x.get("holder") not in (None, issuer)]
             prefer = others or prefer
-        haves = [r for r in self._retained_roots() if r != h.root][:MAX_BASE]
+        haves = self._haves(h)
         f = self.pdt.trees.fetch_tree(h.root, haves=haves, prefer=prefer, timeout=self.pdt.load_timeout)
         self.fetching[h.root] = f
         return f
@@ -672,11 +734,23 @@ class Ref:
             wait = min(cap, RETRY_BASE_S * 2 ** (retry[0] - 1))
             retry[1] = now + wait + random.uniform(0, wait / 2)
 
-    def _retained_roots(self) -> list[str]:
-        return [r for r in self.known if r in self.complete_roots or self.store.complete(r)]
+    def _haves(self, h: Head) -> list[str]:
+        """The roots a fetch names as held, as Java's ``Refs.haves``: the head's held bases first, then the newest held
+        versions, at most MAX_BASE. Before 2026-12-11 every known version was walked for completeness on each fetch,
+        seconds of CPU per fetch once a busy ref knew hundreds of versions (example 33)."""
+        haves = [b for b in h.base if b != h.root and self.held(b)][:MAX_BASE]
+        for root in reversed(list(self.known)):
+            if len(haves) >= MAX_BASE:
+                break
+            if root != h.root and root not in haves and self.held(root):
+                haves.append(root)
+        return haves
 
     def heads(self, wait: bool = True) -> list[Head]:
-        """The heads in merge order (PD-R-02); a head whose root cannot load within the timeout is ignored."""
+        """The heads in merge order (PD-R-02); a head whose root cannot load within the timeout is left out. While
+        every live version is still loading, the heads are the last ones a read found loaded: a reader whose fetch of
+        the newer version runs slow (a cold fetch under load, once the writer cancelled the version it held) answers
+        that version, never the empty value, until a newer one loads (example 33, 2026-12-11)."""
         with self._lock:
             live = self._live_entries()
             loadable = self._loadable(live, wait)
@@ -687,7 +761,25 @@ class Ref:
                 folded = superseded_by(loadable, live)
                 if folded:
                     loadable = [h for h in loadable if (h.root, h.entry_id) not in folded]
-            return heads_among(loadable)
+            heads = heads_among(loadable)
+            if heads:
+                self.loaded_heads = heads
+                return heads
+            return self._last_loaded() if considered else heads
+
+    def _last_loaded(self) -> list[Head]:
+        """The heads a read answers while every live version is still loading: the last heads a read found loaded
+        when this reader still holds them all, else the held version with the largest seq this reader knows, as Java's
+        Refs.deref answers a linear ref whose head is taken (latestHeldVersion); none when it holds no version."""
+        if self.loaded_heads and all(self.held(h.root) for h in self.loaded_heads):
+            return list(self.loaded_heads)
+        best = None
+        for version in list(self.known.values()):
+            if best is not None and (version.seq, version.order()) <= (best.seq, best.order()):
+                continue
+            if self.held(version.root):
+                best = version
+        return [] if best is None else [best]
 
     def _value_of(self, root: str, store=None):
         store = store or self.store
@@ -757,7 +849,7 @@ class Ref:
                 acc = acc.merge3(base, later_value, resolver)
         return acc
 
-    def _walk(self, root: str, sources: list[str] | None = None) -> tuple[list[str], bool]:
+    def _walk(self, root: str, sources=None) -> tuple[list[str], bool]:
         """The roots reachable from ``root`` over base links, breadth first and the root itself
         first, as Refs.java's ancestors lists them: a root first reached at step 64 joins the
         walk and the walk does not follow its bases. With them, whether the walk ends at first
@@ -765,7 +857,9 @@ class Ref:
         every version at step 64 has no base (HLC round five, 2026-11-08, decision E16).
         A version reads its bases from the live entries seen and, when no entry of it was seen,
         from its vg node (PDT 2 phase 7, P2-V-02); with ``sources`` a vg node the store lacks is
-        fetched from them by ``NODE_WANT``, as a merge does, and the tick reads only the nodes it holds."""
+        fetched from them by ``NODE_WANT``, as a merge does, and the tick reads only the nodes it holds. ``sources`` is
+        the peers, or the ``_ChainReader`` the walks of one merge share."""
+        reader = _ChainReader.of(sources)
         seen: dict[str, None] = {}
         complete = True
         frontier = [(root, 0)]
@@ -774,28 +868,28 @@ class Ref:
             if cid in seen:
                 continue
             seen[cid] = None
-            bases = self._bases(cid, sources)
+            bases = self._bases(cid, reader)
             if bases is None:
                 complete = False
                 continue
             if depth >= MAX_BASE_STEPS:
                 complete = complete and not bases
                 continue
-            self._learn_parents(cid, bases, sources)
+            self._learn_parents(cid, bases, reader)
             for b in bases:
                 if b not in seen:
                     frontier.append((b, depth + 1))
         return list(seen), complete
 
-    def _bases(self, root: str, sources: list[str] | None) -> tuple | None:
+    def _bases(self, root: str, reader: _ChainReader) -> tuple | None:
         """A version's bases: from the entries seen, else from its vg node; None when neither describes it."""
         version = self.known.get(root)
         if version is not None:
             return version.base
-        node = self._chain_node(root, sources)
+        node = self._chain_node(root, reader)
         return None if node is None else node.bases
 
-    def _chain_node(self, root: str, sources: list[str] | None) -> VgNode | None:
+    def _chain_node(self, root: str, reader: _ChainReader) -> VgNode | None:
         """The vg node of a version, read before or now through the CID its head or a child's link named. A node that
         does not hash to its CID or names another root leaves the version without ancestry (P2-V-02)."""
         node = self.chain.get(root)
@@ -804,7 +898,7 @@ class Ref:
         cid = self.ancestry.get(root)
         if cid is None:
             return None
-        data = self._chain_bytes(cid, sources)
+        data = self._chain_bytes(cid, reader)
         if data is None:
             return None
         try:
@@ -816,43 +910,52 @@ class Ref:
             return None
         self.chain[root] = node
         self.pdt.chain_nodes_read += 1
+        reader.read(node)
         return node
 
-    def _chain_bytes(self, cid: str, sources: list[str] | None) -> bytes | None:
-        """A vg node from the store, else, with ``sources``, by ``NODE_WANT`` from them first and then the holders.
-        A node whose fetch failed is asked for again only after a backoff that doubles with each failure, with a
-        random spread (swarm retries, ROBUSTNESS.md §10.2), so a head that names a node nobody holds costs each merge
-        no load timeout."""
+    def _chain_bytes(self, cid: str, reader: _ChainReader) -> bytes | None:
+        """A vg node from the store, else, when the reader has sources, by ``NODE_WANT`` from them first and then the
+        holders. A node whose fetch failed is asked for again only after a backoff that doubles with each failure, with
+        a random spread (swarm retries, ROBUSTNESS.md §10.2), so a head that names a node nobody holds costs each merge
+        no load timeout; and once one fetch of the reader failed, its walks ask for no other node, which starts its
+        backoff as a failed fetch does, as Java's ChainReader leaves it out."""
         data = self.store.get(cid)
-        if data is not None or sources is None:
+        if data is not None or reader.sources is None:
             return data
         miss = self.chain_misses.get(cid)
-        now = time.monotonic()
-        if miss is not None and now < miss[1]:
+        if miss is not None and time.monotonic() < miss[1]:
+            return None
+        if reader.failed:
+            self._chain_missed(cid)
             return None
         try:
-            data = self.pdt.trees.load(cid, prefer=sources, timeout=self.pdt.load_timeout)
+            data = self.pdt.trees.load(cid, prefer=reader.sources, timeout=self.pdt.load_timeout)
         except nodes.NodeUnavailable:
-            self.pdt.chain_nodes_missed += 1
-            miss = self.chain_misses.setdefault(cid, [0, 0.0])
-            miss[0] += 1
-            wait = min(max(RETRY_BASE_S, self.pdt.load_timeout * UNLOADABLE_BACKOFF), RETRY_BASE_S * 2 ** (miss[0] - 1))
-            miss[1] = time.monotonic() + wait + random.uniform(0, wait / 2)
-            while len(self.chain_misses) > CHAIN_MISSES_KEPT:
-                del self.chain_misses[next(iter(self.chain_misses))]
+            reader.failed = True
+            self._chain_missed(cid)
             return None
         self.chain_misses.pop(cid, None)
         return data
 
-    def _learn_parents(self, root: str, bases: tuple, sources: list[str] | None) -> None:
+    def _chain_missed(self, cid: str) -> None:
+        """Counts a vg node a walk could not get and starts or doubles its backoff."""
+        self.pdt.chain_nodes_missed += 1
+        miss = self.chain_misses.setdefault(cid, [0, 0.0])
+        miss[0] += 1
+        wait = min(max(RETRY_BASE_S, self.pdt.load_timeout * UNLOADABLE_BACKOFF), RETRY_BASE_S * 2 ** (miss[0] - 1))
+        miss[1] = time.monotonic() + wait + random.uniform(0, wait / 2)
+        while len(self.chain_misses) > CHAIN_MISSES_KEPT:
+            del self.chain_misses[next(iter(self.chain_misses))]
+
+    def _learn_parents(self, root: str, bases: tuple, reader: _ChainReader) -> None:
         """Learns which vg node describes each base no entry seen describes: the version's vg node links one per base."""
         if all(b in self.known or b in self.ancestry or b in self.chain for b in bases):
             return
-        child = self._chain_node(root, sources)
+        child = self._chain_node(root, reader)
         if child is None:
             return
         for link in child.previous:
-            data = self._chain_bytes(link.cid, sources)
+            data = self._chain_bytes(link.cid, reader)
             if data is None or not cids.verifies(link.cid, data):
                 continue
             try:
@@ -864,6 +967,7 @@ class Ref:
                 if parent.root not in self.chain:
                     self.chain[parent.root] = parent
                     self.pdt.chain_nodes_read += 1
+                    reader.read(parent)
 
     def _chain_sources(self, heads: list[Head]) -> list[str]:
         """The peers a walk asks for the vg nodes its store lacks (P2-V-02): the heads' issuers first, then the writer of
@@ -879,8 +983,8 @@ class Ref:
         2026-11-08, decision E16); otherwise there is none."""
         if all(not h.base for h in heads):
             return EMPTY_BASE
-        sources = self._chain_sources(heads)
-        walked = [self._walk(h.root, sources) for h in heads]
+        reader = _ChainReader(self._chain_sources(heads))
+        walked = [self._walk(h.root, reader) for h in heads]
         walks = [w for w, _ in walked]
         others = [set(w) for w in walks[:-1]]
         for candidate in walks[-1]:
@@ -1063,10 +1167,27 @@ class Ref:
         raise nodes.NodeUnavailable(root, [], f"version {root} of {self.name} is not held")
 
     def tick(self) -> None:
+        """The ref's share of the facade's tick. A read holds the ref while it waits, up to a load timeout for each
+        fetch a merge starts, so every step here passes the ref over while a read holds it and a later tick does the
+        work, as Java's tick never waits on a read: before 2026-12-12 the retry step waited for the lock, and a read
+        that waited out its fetches stalled the whole facade tick, the tree fetches' own ticks included, for as long
+        (example 33, core gate 3: the timed-out chain fetches stayed under way, treeFetchesActive 8)."""
+        if self.pdt.follow != FOLLOW_LAZY:
+            self._follow()
         if self.pdt.follow != FOLLOW_LAZY and (self.fetching or self.retries):
             self._retry()
         if self.own:
             self._tend_own()
+        if self.watchers:
+            if not self._lock.acquire(blocking=False):
+                return
+            try:
+                self._deliver()
+            finally:
+                self._lock.release()
+
+    def _deliver(self) -> None:
+        """Calls the watchers with the value when the heads moved since the last call (PD-R-07)."""
         if self.watchers:
             heads = self.heads(True)
             roots = tuple(h.root for h in heads)
@@ -1088,9 +1209,13 @@ class Ref:
         reader finds a base, and its grace starts again when it stops being superseded."""
         peer, space = self.pdt.peer, self.pdt.space
         now = peer._now_ms()
-        with self._lock:
+        if not self._lock.acquire(blocking=False):
+            return  # a read holds the ref: the next tick tends the own heads, well within the grace and the half lease
+        try:
             live = self._live_entries()
             cancellable = self._cancellable(live)
+        finally:
+            self._lock.release()
         live_roots = {h.root for h in live}
         for entry_id, own in list(self.own.items()):
             dto = peer.states.get(entry_id)
@@ -1143,10 +1268,83 @@ class Ref:
             return set()
         return set(self._walk(lowest)[0]) - {lowest}
 
+    def _follow(self) -> None:
+        """The full follow between reads (PD-X-07), as Refs.java's onEvent and its tick's recheck: each head of the
+        name that folded here offers its inline delta to the store, a head that a later one superseded and its writer
+        cancelled since included, and a live head whose root is still missing starts its fetch, with no read needed.
+        Before 2026-12-11 this reader looked at the heads only on a read, so a reader that read rarely lost the inline
+        delta of every version cancelled in between, and its next read fetched the whole difference by request: under
+        load, minutes of failed attempts (example 33). Runs when a state folded since the last look, or while a live
+        head still waits for a fetch to start."""
+        peer = self.pdt.peer
+        count = getattr(peer, "fold_count", None)
+        folds = count() if callable(count) else None
+        if folds is not None and folds == self._follow_folds and not self._follow_waiting:
+            return
+        if not self._lock.acquire(blocking=False):
+            return  # a read holds the ref, and may wait its load timeout: the next tick looks, and the trees tick on
+        try:
+            self._follow_folds = folds
+            live = self._live_entries()
+            self._loadable(live, False)
+            live_roots = {h.root for h in live}
+            in_use = {b for h in live for b in h.base}
+            for root, f in list(self.fetching.items()):
+                if root not in live_roots and root not in in_use and not f.done.is_set():
+                    # the head that asked for it is gone and no live head names it: Java's tick cancels the session
+                    # rather than keep it running (fullTick)
+                    del self.fetching[root]
+                    f.cancel()
+            self._follow_waiting = any(h.entry_id not in self.ignored and not self.held(h.root)
+                                       and h.root not in self.fetching and h.root not in self.retries for h in live)
+        finally:
+            self._lock.release()
+
+    def _offer_inline(self) -> None:
+        """Offers the store the inline delta of every head entry of the name that folded since the last look, live or
+        not, as Refs.java's onEvent takes each head's delta when it arrives: a cancelled or lapsed head's record still
+        carries its nodes, which the walk from its root verifies, so a later version that shares them loads without a
+        fetch. Each entry is offered once, while the peer holds it.
+
+        Each such entry's version joins the known versions too, live or not, as Refs.java's onEvent records every head
+        that arrives (toHead): a base walk then reads the bases of a version cancelled between two looks from its
+        record. Before 2026-12-12 only the entries live at a look were recorded, so under load (a read that waited out
+        load timeouts held the ref, and the tick passed it over) the versions written and cancelled meanwhile were
+        known only by their vg nodes, which their writers had released; the merge asked for each in turn, a load
+        timeout apiece, found no common base, and took the later head whole (example 33, core gate 3)."""
+        peer, space_id = self.pdt.peer, self.pdt.space._space_id()
+        now = peer._now_ms()
+        seen = set()
+        for entry_id, dto in list(peer.states.items()):
+            record = dto.get("record") or {}
+            if record.get("type") != PREF_TYPE or record.get("spaceId") != space_id:
+                continue
+            if (record.get("tags") or {}).get(NAME_TAG) != self.name:
+                continue
+            seen.add(entry_id)
+            if entry_id in self.followed:
+                continue
+            raw = peer.payload_of(dto, fetch=False)
+            if raw is None:
+                continue  # a payload not here yet: offered once it arrives
+            self.followed.add(entry_id)
+            value = decode_pref(raw)
+            if (value is None or pref_violation(value) is not None or value["name"] != self.name
+                    or value["kind"] != self.kind.name):
+                continue
+            self._version_of(entry_id, record, value, int(lease_of(dto).get("expiresAtMillis", 0)), now)
+            if not value.get("nodes") or self.held(value["root"]):
+                continue
+            self._apply_inline(value["root"], value["nodes"])
+        self.followed.intersection_update(seen)
+
     def _retry(self) -> None:
         """Swarm retries (ROBUSTNESS.md §10.3 E1): a live head whose fetch failed is fetched again from the tick once
-        its backoff ends, with no read needed; the nodes stored before stay, so the fetch asks only for the rest."""
-        with self._lock:
+        its backoff ends, with no read needed; the nodes stored before stay, so the fetch asks only for the rest. A read
+        that holds the ref settles and starts its own fetches, so the tick passes the ref over meanwhile."""
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
             self._settle_fetches()
             live = self._live_entries()
             roots = {h.root for h in live}
@@ -1157,6 +1355,8 @@ class Ref:
                 if (retry is not None and now >= retry[1] and h.entry_id not in self.ignored and h.root not in self.fetching
                         and not self.held(h.root)):
                     self._fetch(h)
+        finally:
+            self._lock.release()
 
     def stats(self) -> dict:
         return {"heads": len(self.last_heads), "deltasInline": self.deltas_inline, "deltasFetched": self.deltas_fetched,

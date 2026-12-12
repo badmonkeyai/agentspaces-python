@@ -18,3 +18,9 @@ membership advertisements, entry-write deltas, the `GROUP_AD_WANT`/`GROUP_AD`
 bootstrap frames, and the `aspace:cap/aggregate` and `aspace:cap/gossip-learn`
 pipe payloads; `decode_frame` drops any envelope whose `ver` is not 3 before
 verifying its signature (spec §9). `peer.py` is the TCP peer.
+
+`model_wire.py` holds the records of the fleet model service and the session
+log, in the Java `agentspaces-model-wire` field order. `models.py` is the
+model client (`Models`: `chat` and `stream`), `model_server.py` serves a
+model to the fleet, and `sessions.py` is the session log. `tools/model_wire_peer.py`
+is the interop peer the cross-language model-wire test drives.

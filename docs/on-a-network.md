@@ -175,6 +175,16 @@ in flight keeps polling across the gap. `close()` by the owner is final.
   link is so repaired at the seed's next round. A state joined from two
   inputs goes as its most advanced signed input, since nobody signed the
   join.
+- **The peer's own anti-entropy rounds.** The other way round, the peer
+  reconciles with its seed every period, as a Java member reconciles with
+  a random member. It sends the digests of the revocation streams, the view
+  and every space it pulled, and the seed answers only what differs. A rumor
+  lost on the way in, such as a cancel, so arrives by the next round rather
+  than at the next reconnect. The base period is the founding's gossip
+  period (1 s by default; `Peer(anti_entropy_period_s=...)`, 0.1 to 60 s).
+  It doubles after each round in which nothing moved, up to 32 times, and
+  the next change brings it back (`peer.anti_entropy_rounds`). The rounds
+  stop when the peer closes.
 - **A winner's round through the seed.** A `DIGEST` another member addressed
   to this peer and the seed carried is answered only for the spaces where
   this peer holds a displaced claim (a better claim displaced a claim made

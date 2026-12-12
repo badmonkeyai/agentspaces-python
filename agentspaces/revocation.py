@@ -154,10 +154,32 @@ class Registry:
         key = target["kind"] + ":" + canonical_target(target)
         return _keep(self.credentials, key, (rank, issued, digest, ad))
 
+    # ---------------------------------------------------------- anti-entropy
+
+    def digest(self, stream: str) -> bytes:
+        """This registry's text digest of one revocation stream, as Java's ``RevocationRegistry.digest``
+        (``r:<revoked peer>=<sha-256 hex of the advertisement>``) and ``CredentialRevocationRegistry.digest``
+        (``c:<kind>:<canonical target>=<hash>``), one line per held revocation in key order: what a periodic
+        anti-entropy round offers, so a partner answers only the revocations this peer lacks. An unknown
+        stream digests as empty (the partner sends everything)."""
+        if stream == PEER_STREAM:
+            prefix, table = "r:", self.peers
+        elif stream == CREDENTIAL_STREAM:
+            prefix, table = "c:", self.credentials
+        else:
+            return b""
+        return "".join(f"{prefix}{key}={held[2]}\n"
+                       for key, held in sorted(list(table.items()))).encode("utf-8")
+
     # ---------------------------------------------------------- enforcement
 
     def peer_revoked(self, peer_id: str) -> bool:
         return peer_id in self.peers
+
+    def join_credential_revoked(self, credential_hash: bytes) -> bool:
+        """CredentialRevocationRegistry.joinCredentialRevoked: the group revoked the credential, or the
+        delegation, with this SHA-256 (a JOIN_CREDENTIAL target)."""
+        return ("JOIN_CREDENTIAL:" + bytes(credential_hash).hex()) in self.credentials
 
     def refuses(self, agent_id, agent_key, signing_ms) -> bool:
         """RevocationView.refuses: a newly arriving signature by ``agent_id``

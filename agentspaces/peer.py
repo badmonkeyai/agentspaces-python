@@ -37,6 +37,7 @@ from . import beacon, cbor, digests, horizon, records, social, tls, wire
 from .identity import (Identity, derive_id, instant_iso, verify_agent_certificate_covering,
                        verify_signed_group_ad)
 from . import revocation as revocations
+from .warrants import Serving, WITHHELD_KINDS
 from .seed import Seed, parse_seed
 from .timesource import SYSTEM, TimeSource, wait_until
 
@@ -209,6 +210,15 @@ DIAL_STAGGER_S = 0.25
 #: At most this many seed dials are out at once (a hostname may resolve to many addresses); the next
 #: starts when one fails.
 DIALS_IN_FLIGHT_MAX = 16
+#: The periodic anti-entropy round's base period bounds, as Java's ``GossipBus.antiEntropyPeriod`` setter
+#: (``ANTI_ENTROPY_PERIOD_FLOOR_MILLIS``, ``ANTI_ENTROPY_PERIOD_CEILING_MILLIS``). Without a setting the
+#: base is the founding's gossip period (``horizon_round_millis``: 1 s by default), as Java's.
+ANTI_ENTROPY_PERIOD_FLOOR_S = 0.1
+ANTI_ENTROPY_PERIOD_CEILING_S = 60.0
+#: How far a quiet peer's round period stretches: it doubles after each round with no activity, up to
+#: 32 times the base (SPEC §5.3; Java's ``GroupRuntime.MAX_BACKOFF_MULTIPLIER``), and the next activity
+#: brings it back to the base. A round always runs, however long the peer has been quiet.
+ANTI_ENTROPY_STRETCH = 32
 
 
 def take_judged_within_millis(settle_millis: int) -> int:
@@ -289,7 +299,7 @@ class Peer:
                  appcard_level: int = APPCARD_LEVEL, ad_cache_max_entries: int = AD_CACHE_MAX_ENTRIES,
                  ad_cache_max_bytes: int = AD_CACHE_MAX_BYTES,
                  spill_max_fetch_bytes: int = wire.CARD_SPILL_MAX_FETCH_BYTES, horizon_hint: bool = True,
-                 time_source: TimeSource | None = None):
+                 time_source: TimeSource | None = None, anti_entropy_period_s: float | None = None):
         if not 1 <= appcard_level <= APPCARD_LEVEL:
             raise ValueError(f"this client reads AppCard levels 1 to {APPCARD_LEVEL}: {appcard_level}")
         if ad_cache_max_entries <= 0 or ad_cache_max_bytes <= 0 or spill_max_fetch_bytes <= 0:
@@ -521,11 +531,40 @@ class Peer:
         # fetched, by id, and the ids it asked for with when it asked.
         self.blocks: dict[str, bytes] = {}
         self._block_asked: dict[str, float] = {}
+        # Read secrecy (SPEC §7.5a, srad/authorization.md D29), only in a warranted group: what this peer withheld
+        # from members a closed space is not served to, by kind and by stream (Java's GossipBus.withheld), the
+        # pushes it left out, frames no relay with read could carry (D29c), the spaces whose entries reference each
+        # payload (D29d), the states each writer wrote (D29i), the own entries a reader acknowledged in a drop box
+        # (D29b), the answers this peer gave as a drop box by space, and the members served at the last move.
+        self._withheld: dict[str, int] = {}
+        self._withheld_by_stream: dict[str, int] = {}
+        self._withheld_logged: dict = OrderedDict()
+        self.pushes_skipped = 0
+        self._unroutable: dict[str, int] = {}
+        self._payload_spaces: dict[str, set] = {}
+        self._writer_states: dict[str, dict] = {}
+        self._drop_acked: dict[str, str] = {}
+        self._drop_box_answers: dict[str, int] = {}
+        self._served_at_evidence: set = set()
         # The content swarm attached to this peer (``agentspaces.capabilities.content``):
         # resolves ``b`` references and takes payloads above its escalation bound.
         self.content = None
         #: The first wait of the redial table (``REDIAL_TABLE_S``); the table's waits scale with it.
         self.reconnect_interval_s = 5.0
+        # The periodic anti-entropy rounds toward the seed (``anti_entropy_tick``, SPEC §5.3): the base
+        # period set (None: the founding's gossip period), when the last round or link-ready pull went out
+        # (monotonic; None while no link was ready), the quiet rounds in a row (the stretch's exponent,
+        # at most 5), the activity counter and the value of it the last round saw, the rounds run, and the
+        # thread that runs them with the condition it waits on.
+        self._ae_cond = threading.Condition()
+        self._ae_thread: threading.Thread | None = None
+        self._anti_entropy_period_s: float | None = None
+        self.anti_entropy_period_s = anti_entropy_period_s
+        self._ae_last: float | None = None
+        self._ae_quiet = 0
+        self._ae_activity = 0
+        self._ae_seen = 0
+        self.anti_entropy_rounds = 0
         #: How long the seeds are dialed before a bootstrapped peer reads its beacon document again.
         self.reconnect_window_s = 600.0
         self.reconnects = 0
@@ -614,6 +653,9 @@ class Peer:
         self._displaced_held: dict[str, dict] = {}
         self._reoffer_lock = threading.Lock()
         self.displaced_reoffers = 0
+        # The warrants of a warranted group (SPEC §7.5a, srad/authorization.md AZ-G-07): None in a legacy group,
+        # which this peer judges and advertises exactly as before; set by enable_warrants.
+        self.warrants = None
 
     # ------------------------------------------------------------- lifecycle
 
@@ -639,6 +681,7 @@ class Peer:
         self._start_reader()
         self.introduce()
         self.pull_revocations()
+        self._arm_anti_entropy()
         self._learn_seed()
 
     def _start_reader(self) -> None:
@@ -878,6 +921,7 @@ class Peer:
                     self.pull_ads()
                 for space in list(self._pulled_spaces):
                     self.pull_space(space)
+                self._arm_anti_entropy()
                 self._learn_seed()
                 return True
             self._pause_redial(self._next_redial_wait())
@@ -1124,6 +1168,8 @@ class Peer:
         sweeper = self._sweeper
         if sweeper is not None:
             sweeper.wake()  # it sees the peer closed and ends
+        with self._ae_cond:
+            self._ae_cond.notify_all()  # the anti-entropy rounds see the peer closed and end
         self._wake_fold_waiters()
 
     @property
@@ -1220,6 +1266,8 @@ class Peer:
         sweeper = self._sweeper
         if sweeper is not None:
             sweeper.ensure_alive()
+        if self._ae_last is not None:
+            self._ensure_anti_entropy_thread()  # the rounds' thread, started again if it died
         resumed = self._judge_wall_step()
         if late_s > LATE_WAKE_S and not resumed:
             self._late_wake(late_s)
@@ -1460,6 +1508,7 @@ class Peer:
             self.pull_ads()
         for space in list(self._pulled_spaces):
             self.pull_space(space)
+        self._arm_anti_entropy()  # those pulls were a round: the next one period from now
 
     # ------------------------------------------------------------- protocol
 
@@ -1501,6 +1550,27 @@ class Peer:
         self._hello_sent_on = sock
         self._send("CHANNEL_HELLO", wire.channel_hello_body(True, attested), attested)
 
+    def enable_warrants(self, grant: str | None = None, grants=None, credential_hints=()):
+        """Judges this group by its warrants (SPEC §7.5a, srad/authorization.md AZ-G-07, AZ-J-08): this peer
+        advertises ``wire.authz=1``, carries its grants under ``aspace:roles``, reads every member's grants and
+        proven delegations, judges every inbound state and claim per entry (closed until the role book arrives,
+        D27), and refuses before sending a write, take, completion or renewal the role book would refuse
+        (``warrants.SpaceAdmissionError``). ``grant`` is the configured grant (the hint text, ``file:<path>`` or
+        ``env:<NAME>``, as the starter's ``authz.grant``); ``grants`` are RoleGrants in hand;
+        ``credential_hints`` name hint keys beside ``aspace:join`` whose delegated credentials prove a
+        ``delegation:`` subject (D25). Call it before the peer introduces itself: only a group with a signed
+        founding (a configured ``founder`` or a verified founding) can be warranted, and until the founder is
+        known every act is refused. Returns the binding (``warrants.Warrants``)."""
+        from . import warrants as _warrants
+        if self.warrants is not None:
+            return self.warrants
+        held = list(grants or ()) + _warrants.configured_grants(grant)
+        self.warrants = _warrants.Warrants(self, held, credential_hints)
+        self.warrants.drain()
+        if self._running and self._socket is not None:
+            self.introduce()
+        return self.warrants
+
     def write_entry(self, space: str, type_name: str, value: dict,
                     agent_name: str = "python", lease_millis: int = 600_000,
                     agent=None, tags: dict | None = None) -> str:
@@ -1511,6 +1581,10 @@ class Peer:
         and tag shards read them."""
         if agent is not None and self.revocations.refuses(agent.agent_id, agent.public_raw, None):
             raise ValueError(f"{agent.agent_id} is revoked in this group")
+        if self.warrants is not None:
+            # AZ-E-01: a write the role book refuses fails here, before anything is sent
+            self.warrants.require_write(agent.agent_id if agent is not None else self.identity.agent(agent_name),
+                                        space, type_name, tags, value)
         payload = cbor.dumps(value)
         payload_ref = None
         if self.content is not None and self.content.escalate_above > 0 \
@@ -1526,7 +1600,7 @@ class Peer:
                                           self.identity, agent_name, lease_millis,
                                           agent=agent, now_ms=self._now_ms(), tags=tags,
                                           payload_ref=payload_ref)
-        self._send("RUMOR", body)
+        self._push_space(space, body)
         # The writer holds its own entry too, so a local read sees it at once.
         delta = cbor.loads(cbor.loads(body)["payload"])
         if isinstance(delta.get("state"), dict):
@@ -1738,6 +1812,9 @@ class Peer:
         other seed the pull is the empty digest of every release, answered whole."""
         self._pulled_spaces.add(space)
         self._collect_if_due()
+        if self._gated(space):
+            self._pull_gated(space)
+            return
         budget = self.pull_budget()
         if budget is None:
             self._send("DIGEST", wire.digest_body(
@@ -1748,6 +1825,31 @@ class Peer:
                                        "sent": hashlib.sha256(text).digest()}
         self._send("DIGEST", wire.digest_body(
             {f"space:{space}": text, **{stream: b"" for stream in revocations.STREAMS}}, budget=budget))
+
+    def _pull_gated(self, space: str, periodic: bool = False) -> None:
+        """A pull of a closed space of a warranted group (SPEC §7.5a *Read secrecy*, D29), toward each link's
+        member by the pair's serving: ``FULL`` opens with this replica's digest, as any pull; ``COLLECT`` (the
+        member is a drop box) with the acknowledgements of the member's own entries (D29b), unbudgeted; ``DELIVER``
+        and ``NONE`` leave the stream out (a drop box offers its stream in nothing it opens), and the revocation
+        streams still ride along. A ``periodic`` round's pull (``anti_entropy_round``) offers this replica's own
+        text digest under ``FULL`` budgeted or not, leaves out the revocation streams (the round offers them once,
+        by their digests) and sends nothing toward a member it leaves the stream out for."""
+        stream = f"space:{space}"
+        for member in self._link_members():
+            serving = self.serving_to(space, member)
+            streams = {} if periodic else {s: b"" for s in revocations.STREAMS}
+            budget = None
+            if serving == Serving.FULL:
+                budget = self.pull_budget()
+                text = self.space_digest(space) if budget is not None or periodic else b""
+                streams[stream] = text
+                if budget is not None:
+                    self._budgeted_pulls[space] = {"budget": budget, "continuations": 0,
+                                                   "sent": hashlib.sha256(text).digest()}
+            elif serving == Serving.COLLECT:
+                streams[stream] = self.acknowledgements_for(space, member)
+            if streams:
+                self._send_link("DIGEST", wire.digest_body(streams, budget=budget), member)
 
     def pull_budget(self) -> int | None:
         """The budget this peer names on a pull (annex I.6), or None for an unbudgeted pull. A
@@ -1835,6 +1937,9 @@ class Peer:
             pull = self._budgeted_pulls.get(space)
             if pull is None:
                 continue  # an answer to no budgeted pull of ours: the states folded, nothing more
+            if self._gated(space) and self.serving_to(space, self.seed_peer) != Serving.FULL:
+                self._budgeted_pulls.pop(space, None)  # D29: the stream is no longer served both ways
+                continue
             if left <= 0 or pull["continuations"] >= MAX_PULL_CONTINUATIONS:
                 self._budgeted_pulls.pop(space, None)
                 continue
@@ -1858,6 +1963,146 @@ class Peer:
         self.pull_space(space)
         return True
 
+    # ------------------------------------------------------------- periodic anti-entropy (SPEC §5.3)
+    #
+    # Java's node runs an anti-entropy round per group on its loop (``PeerNode.runAntiEntropy``,
+    # ``GroupRuntime.claimAntiEntropyRound``, ``GossipBus.antiEntropyTick``): every period it sends the
+    # digest of every stream it holds to one random member, which answers what differs. The base period
+    # is the founding's gossip period (1 s by default); after a round with no activity it doubles, up to
+    # 32 times the base, and the first activity brings it back. A dial-only peer's one partner is its
+    # seed, so its rounds go there (as the Rust client's dial-only rounds do): a rumor this peer missed,
+    # a cancel above all, arrives by the next round rather than by the next reconnect.
+
+    @property
+    def anti_entropy_period_s(self) -> float:
+        """The base period of this peer's anti-entropy rounds, in seconds: the one set, else the founding's
+        gossip period (``horizon_round_millis``; 1 s, Java's default, before a founding is held)."""
+        if self._anti_entropy_period_s is not None:
+            return self._anti_entropy_period_s
+        return self.horizon_round_millis() / 1000
+
+    @anti_entropy_period_s.setter
+    def anti_entropy_period_s(self, seconds: float | None) -> None:
+        """Sets the base period (``ANTI_ENTROPY_PERIOD_FLOOR_S`` to ``ANTI_ENTROPY_PERIOD_CEILING_S``, as
+        Java's runtime setter), or None for the founding's gossip period; the next round is judged again."""
+        if seconds is not None:
+            seconds = float(seconds)
+            if not ANTI_ENTROPY_PERIOD_FLOOR_S <= seconds <= ANTI_ENTROPY_PERIOD_CEILING_S:
+                raise ValueError(f"the anti-entropy period is from {ANTI_ENTROPY_PERIOD_FLOOR_S} s to "
+                                 f"{ANTI_ENTROPY_PERIOD_CEILING_S} s, not {seconds}")
+        self._anti_entropy_period_s = seconds
+        with self._ae_cond:
+            self._ae_cond.notify_all()
+
+    def anti_entropy_period_now_s(self) -> float:
+        """The period the next round waits after the last: the base while anything moved since the last
+        round, else the base doubled per quiet round in a row, at most ``ANTI_ENTROPY_STRETCH`` times."""
+        base = self.anti_entropy_period_s
+        if self._ae_activity != self._ae_seen:
+            return base
+        return base * min(ANTI_ENTROPY_STRETCH, 1 << min(self._ae_quiet, 5))
+
+    def next_anti_entropy_s(self) -> float | None:
+        """When the next round is due, on the time source's monotonic clock; None while the peer is
+        closed, holds no link, or no link was ready yet (the link-ready pulls are the first round)."""
+        last = self._ae_last
+        if last is None or self._closed or not self._running or self._socket is None:
+            return None
+        return last + self.anti_entropy_period_now_s()
+
+    def anti_entropy_tick(self) -> bool:
+        """Runs a round when one is due (``next_anti_entropy_s``); returns whether it ran. The round's
+        thread calls it; a test calls it after moving a virtual clock."""
+        due = self.next_anti_entropy_s()
+        if due is None or self.time.monotonic() < due:
+            return False
+        self.anti_entropy_round()
+        return True
+
+    def anti_entropy_round(self) -> None:
+        """One round toward the seed: the revocation streams and the view with this peer's digests of
+        them, then each space this peer pulled with its own text digest (``space_digest``), so the seed
+        answers only what differs, as Java's text round. The DIGEST and PULL_RESP frames are the pull's;
+        toward a ``wire.ae=2`` seed a space carries the pull budget, and a cut answer continues as any
+        budgeted pull does. A closed space of a warranted group goes only as its serving allows (D29).
+        The advertisements stream is left to the link-ready and resume pulls (this client keeps no
+        digest of it). Counts the round, and stretches the next period when nothing moved since the
+        last."""
+        activity = self._ae_activity
+        active = activity != self._ae_seen
+        self._ae_seen = activity
+        self._ae_quiet = 0 if active else min(self._ae_quiet + 1, 5)
+        self._ae_last = self.time.monotonic()
+        self.anti_entropy_rounds += 1
+        self._collect_if_due()
+        self._send("DIGEST", wire.digest_body(
+            {**{stream: self.revocations.digest(stream) for stream in revocations.STREAMS},
+             "view": self.view_digest()}))
+        # SPEC §7.5a: a warranted member offers ``warrants`` before any other space, as the Rust rounds do.
+        for space in sorted(self._pulled_spaces, key=lambda name: (name != "warrants", name)):
+            if self._socket is None:
+                return  # the link went: the link-ready pulls of the next one cover the rest
+            if self._gated(space):
+                self._pull_gated(space, periodic=True)
+                continue
+            text = self.space_digest(space)
+            budget = self.pull_budget()
+            if budget is not None:
+                self._budgeted_pulls[space] = {"budget": budget, "continuations": 0,
+                                               "sent": hashlib.sha256(text).digest()}
+            self._send("DIGEST", wire.digest_body({f"space:{space}": text}, budget=budget))
+
+    def _arm_anti_entropy(self) -> None:
+        """A link is ready and its pulls went out (the first round): the next round one base period
+        from now, the stretch back at the base, and the rounds' thread running."""
+        with self._ae_cond:
+            self._ae_last = self.time.monotonic()
+            self._ae_quiet = 0
+            self._ae_seen = self._ae_activity
+            self._ae_cond.notify_all()
+        self._ensure_anti_entropy_thread()
+
+    def _ensure_anti_entropy_thread(self) -> None:
+        """Starts the rounds' thread unless it runs or the peer is closed (the link's arming and the
+        watchdog may both ask; one thread starts)."""
+        with self._ae_cond:
+            thread = self._ae_thread
+            if self._closed or (thread is not None and thread.is_alive()):
+                return
+            self._ae_thread = threading.Thread(target=self._anti_entropy_loop, name="agentspaces-anti-entropy",
+                                               daemon=True)
+            self._ae_thread.start()
+
+    def _note_activity(self) -> None:
+        """Something this peer holds moved (a fold, a rumor of its own): the next round comes at the
+        base period, and a stretched wait is judged again at once (Java's EL-L-13 snap-back)."""
+        self._ae_activity += 1
+        if self._ae_quiet > 0:
+            with self._ae_cond:
+                self._ae_cond.notify_all()
+
+    def _anti_entropy_loop(self) -> None:
+        """The rounds' thread: runs a due round, then waits on the time source until the next is due or
+        something asks it to judge again (a link ready, activity while stretched, a period set, close).
+        Ends when the peer is closed."""
+        source = self.time
+        while not self._closed:
+            try:
+                self.anti_entropy_tick()
+            except Exception:  # noqa: BLE001 - a fault in one round never ends the rounds
+                LOG.exception("an anti-entropy round of %s failed", self.identity.peer_id)
+            with self._ae_cond:
+                while not self._closed:
+                    token = source.token()
+                    due = self.next_anti_entropy_s()
+                    if due is None:
+                        source.wait(self._ae_cond, None, token)  # no link: wait for the next one
+                        continue
+                    remaining = due - source.monotonic()
+                    if remaining <= 0:
+                        break
+                    source.wait(self._ae_cond, remaining, token)
+
     @property
     def fold_count(self) -> int:
         """How many states and claims have folded so far: a snapshot for ``await_fold``."""
@@ -1880,6 +2125,7 @@ class Peer:
         sweeper = self._sweeper
         if sweeper is not None:
             sweeper.wake()  # a state, a claim or a payload changed: the next deadline may be sooner
+        self._note_activity()  # the anti-entropy rounds keep the base period while things move
 
     def pull_revocations(self, fresh_view: bool = False) -> None:
         """Anti-entropy pull of the revocation streams alone (SPEC §5.6): sent
@@ -1945,7 +2191,22 @@ class Peer:
                 break
             if not isinstance(stream, str) or not stream.startswith("space:") or not isinstance(remote, bytes):
                 continue  # ads, view and revocations: this peer serves none of them to its seed
-            delta = self.space_delta_for(stream[len("space:"):], remote, room)
+            space = stream[len("space:"):]
+            if self._gated(space):
+                # SPEC §7.5a Read secrecy (D29): a closed space's stream is answered only toward a member it is
+                # served to; a drop box answers a reader's acknowledgements with its own entries alone (D29b)
+                serving = self.serving_to(space, sender)
+                if not Serving.answers(serving):
+                    if self._holds_space(space):
+                        self._withhold("pull", sender, stream)  # left out, named nowhere in the answer
+                    continue
+                if serving == Serving.DELIVER:
+                    delta = self._drop_box_delta(space, remote, room)
+                    if delta:
+                        deltas[stream] = delta
+                        room -= len(delta)
+                    continue
+            delta = self.space_delta_for(space, remote, room)
             if delta:
                 deltas[stream] = delta
                 room -= len(delta)
@@ -1965,6 +2226,12 @@ class Peer:
         Returns False, so the frame is ignored and counted as before, when no named space holds one."""
         named = {stream[len("space:"):]: remote for stream, remote in streams.items()
                  if isinstance(stream, str) and stream.startswith("space:") and isinstance(remote, bytes)}
+        for space in [space for space in named if self._gated(space)]:
+            if self.serving_to(space, sender) != Serving.FULL:
+                # D29: a displaced claim's stream is served as any other; left out, named nowhere in the answer
+                del named[space]
+                if self._holds_space(space):
+                    self._withhold("displaced", sender, f"space:{space}")
         held = self._displaced_in(set(named))
         if not held:
             return False
@@ -2065,6 +2332,224 @@ class Peer:
         if not states and not missing:
             return b""
         return cbor.dumps({"states": states, "claims": cbor.canonical_map(missing)})
+
+    # ------------------------------------------------------------- read secrecy (SPEC §7.5a, D29)
+
+    def serving_to(self, space: str, member: str | None) -> str:
+        """How this peer serves a space's stream to a member now (SPEC §7.5a *Read secrecy*, D29; Java's
+        ``ReplicatedSpace.servingTo``): ``FULL`` in a legacy group and for every space that is not ``closed``;
+        in a warranted group's ``closed`` space, the pair's serving by this peer's own counted book
+        (``warrants.Serving``)."""
+        w = self.warrants
+        if w is None:
+            return Serving.FULL
+        return w.serving(space, member)
+
+    def _gated(self, space) -> bool:
+        """Whether a space's serving may vary by member (a warranted group's ``closed`` space). Every other
+        space takes the paths it took before D29, byte for byte."""
+        w = self.warrants
+        return w is not None and w.gated(space)
+
+    def _link_members(self) -> list:
+        """The members this peer's links reach directly: over its one socket, the seed, once its PeerID is
+        known on this link. A gated stream goes to no member this peer cannot name."""
+        return [self.seed_peer] if self.seed_peer else []
+
+    def _send_link(self, kind: str, body: bytes, member: str) -> None:
+        """An unaddressed frame on the link to ``member``: over the one socket, the seed's."""
+        self._send(kind, body)
+
+    def _holds_space(self, space: str) -> bool:
+        """Whether this peer holds a replica of a space: one it follows, or one it holds a state of."""
+        if space in self._followed_spaces():
+            return True
+        from .identity import space_id_local
+        space_id = space_id_local(f"{self.group}/{space}")
+        return any((dto.get("record") or {}).get("spaceId") == space_id for dto in list(self.states.values()))
+
+    def _followed_spaces(self) -> set:
+        """The spaces this peer pulled or a ``Space`` attached."""
+        return set(self._pulled_spaces) | {s.name for s in (getattr(self, "_agentspaces_spaces", None) or ())}
+
+    def _push_space(self, space: str, body: bytes) -> None:
+        """A rumor of a space's stream (a write, claim, completion, renewal or cancel). A gated stream goes only
+        to a member it is served to (``FULL`` or ``DELIVER``, D29); every other leaves as before."""
+        self._note_activity()
+        if not self._gated(space):
+            self._send("RUMOR", body)
+            return
+        members = self._link_members()
+        if not members:
+            self.pushes_skipped += 1
+        for member in members:
+            if Serving.pushes(self.serving_to(space, member)):
+                self._send_link("RUMOR", body, member)
+            else:
+                self.pushes_skipped += 1
+
+    def _withhold(self, kind: str, member, stream: str) -> None:
+        """Counts what a member asked of a stream that was not served to it (D29, AZ-E-04): an honest member never
+        asks, so each count is a stale view or a member trying a way in. Logged once per member, kind and
+        stream."""
+        self._withheld[kind] = self._withheld.get(kind, 0) + 1
+        self._withheld_by_stream[stream] = self._withheld_by_stream.get(stream, 0) + 1
+        key = (str(member), kind, stream)
+        if key not in self._withheld_logged:
+            self._withheld_logged[key] = True
+            while len(self._withheld_logged) > 1024:
+                self._withheld_logged.popitem(last=False)
+            LOG.info("withheld %s of %s from %s: the stream is not served to it (SPEC §7.5a, D29); counted, logged"
+                     " once per member", kind, stream, member)
+
+    def withheld(self) -> dict:
+        """What this peer withheld from members it does not serve a stream to, by kind (Java's
+        ``GossipBus.withheld``, every kind of ``warrants.WITHHELD_KINDS`` included), a snapshot."""
+        return {kind: self._withheld.get(kind, 0) for kind in WITHHELD_KINDS}
+
+    def withheld_by_stream(self) -> dict:
+        """``withheld`` by stream, a snapshot."""
+        return dict(sorted(self._withheld_by_stream.items()))
+
+    def unroutable_by_stream(self) -> dict:
+        """Frames of gated streams no relay with ``read`` could carry, by stream (D29c), a snapshot."""
+        return dict(sorted(self._unroutable.items()))
+
+    def _streams_of(self, kind: str, body: bytes) -> list:
+        """The space streams a frame names (D29c): a rumor's, and those a digest or a pull answer names."""
+        try:
+            decoded = cbor.loads(body)
+        except Exception:  # noqa: BLE001 - a body that does not decode names nothing
+            return []
+        if not isinstance(decoded, dict):
+            return []
+        if kind == "RUMOR":
+            named = [decoded.get("streamId")]
+        elif kind == "DIGEST":
+            named = list((decoded.get("digests") or {}).keys())
+        elif kind == "PULL_RESP":
+            named = list((decoded.get("deltas") or {}).keys()) + list((decoded.get("remainder") or {}).keys())
+        else:
+            return []
+        return [s for s in dict.fromkeys(named) if isinstance(s, str) and s.startswith("space:")]
+
+    def serves_payload(self, requester: str, ref: str) -> bool:
+        """Whether this peer serves a payload's bytes to a member (D29d; Java's ``GossipBus.servesPayload``): a
+        payload no space here references is served as before; one that spaces reference is served when at least
+        one of them answers the member (``FULL`` or ``DELIVER``). A refusal is counted as ``payload``."""
+        spaces = self._payload_spaces.get(ref) if isinstance(ref, str) else None
+        if not spaces or self.warrants is None:
+            return True
+        names = sorted((self.warrants.name_of(space_id) for space_id in spaces), key=str)  # Unnamed kept
+        for name in names:
+            if Serving.answers(self.serving_to(name, requester)):
+                return True
+        self._withhold("payload", requester, f"space:{names[0]}")
+        return False
+
+    def drop_box(self, space: str) -> bool:
+        """Whether this peer's replica of a space is a drop box now (D29b): it may write the closed space and may
+        not read it."""
+        w = self.warrants
+        return w is not None and w.drop_box(space)
+
+    def drop_box_answers(self, space: str) -> int:
+        """Answers this peer gave a reader as a drop box of a space (D29b), each carrying only its own entries."""
+        return self._drop_box_answers.get(space, 0)
+
+    def acknowledgements_for(self, space: str, member: str) -> bytes:
+        """The acknowledgements a reader offers a drop box's writer in place of its digest (D29b): an ``e:`` line
+        for each entry the writer's peer wrote that this replica holds, sorted, and nothing else. Each line names
+        the hash of the state the writer itself wrote (D29i, the merge of the entry's states that are not
+        completed), never this replica's current state, so a later take or completion here changes nothing the
+        writer sees."""
+        from .identity import space_id_local
+        space_id = space_id_local(f"{self.group}/{space}")
+        lines = []
+        with self._state_lock:
+            for entry_id, dto in list(self.states.items()):
+                record = dto.get("record") or {}
+                if record.get("spaceId") != space_id or _issuer_peer(record) != member:
+                    continue
+                written = self._writer_states.get(entry_id)
+                if written is not None:
+                    lines.append(f"e:{entry_id}={digests.state_hash(written)}")
+        return "".join(f"{line}\n" for line in sorted(lines)).encode("utf-8")
+
+    def _drop_box_delta(self, space: str, remote_digest: bytes, room: int = MAX_PULL_RESP_DELTA_BYTES) -> bytes:
+        """A drop box's answer to a reader's acknowledgements (D29b, Java's ``dropBoxDelta``): the state of every
+        own entry the reader did not name and that no reader acknowledged at its current state, and of every own
+        entry the reader named at another state. Every own entry the reader named counts as acknowledged at this
+        replica's current state from then on. Nothing but this peer's own entries ever goes."""
+        from .identity import space_id_local
+        space_id = space_id_local(f"{self.group}/{space}")
+        named = {}
+        for line in remote_digest.decode("utf-8", "replace").split("\n"):
+            eq = line.find("=")
+            if line.startswith("e:") and eq > 2:
+                named[line[2:eq]] = line[eq + 1:]
+        me = self.identity.peer_id
+        offers = []
+        with self._state_lock:
+            for entry_id, dto in list(self.states.items()):
+                record = dto.get("record") or {}
+                if record.get("spaceId") != space_id or _issuer_peer(record) != me:
+                    continue
+                current = self._state_hash(entry_id, dto)
+                theirs = named.get(entry_id)
+                if theirs is None:
+                    if self._drop_acked.get(entry_id) != current:
+                        offers.append((entry_id, dto))
+                    continue
+                if theirs != current:
+                    offers.append((entry_id, dto))
+                self._drop_acked[entry_id] = current
+            for entry_id in [e for e in self._drop_acked if e not in self.states]:
+                del self._drop_acked[entry_id]
+        if not offers:
+            return b""
+        self._drop_box_answers[space] = self._drop_box_answers.get(space, 0) + 1
+        offers.sort(key=lambda item: _stamp_key(item[1].get("leaseStamp")), reverse=True)
+        offers.sort(key=lambda item: not present(item[1]))
+        states: list = []
+        size = 0
+        for entry_id, dto in offers:
+            signed = self._signed_state(entry_id, dto)
+            cost = len(cbor.dumps(signed))
+            if states and size + cost > room:
+                break
+            states.append(signed)
+            size += cost
+        return cbor.dumps({"states": states, "claims": cbor.canonical_map({})})
+
+    def _note_written(self, entry_id: str, dto: dict, fresh: bool) -> None:
+        """D29i and D29d, in a warranted group: the merge of the states the entry's writer signed (every state
+        that is not completed), and, for an entry new here, the space its payload reference belongs to."""
+        if not dto.get("completed"):
+            held = self._writer_states.get(entry_id)
+            self._writer_states[entry_id] = dto if held is None else self._join(held, dto)
+        if fresh:
+            record = dto.get("record") or {}
+            ref = record.get("payloadRef")
+            if isinstance(ref, str) and ref:
+                self._payload_spaces.setdefault(ref, set()).add(record.get("spaceId"))
+
+    def _serving_moved(self) -> None:
+        """The warrants moved, or the seed's PeerID was learned (D29): each followed space now served to a link's
+        member (as a reader, or as a drop box this peer collects from) that was not at the last change gets a
+        targeted round at once, so a grant that arrives starts the flow within one round."""
+        w = self.warrants
+        if w is None or w.index is None or not self._running:
+            return
+        now = set()
+        for space in self._followed_spaces():
+            for member in self._link_members():
+                if self.serving_to(space, member) in (Serving.FULL, Serving.COLLECT):
+                    now.add((space, member))
+        fresh = sorted({space for space, _ in now - self._served_at_evidence})
+        self._served_at_evidence = now
+        for space in fresh:
+            self.pull_space(space)
 
     def _signed_state(self, entry_id: str, dto: dict) -> dict:
         """The signed state to forward for a held state: the state itself, or, for a join neither
@@ -2174,6 +2659,17 @@ class Peer:
         if relay is None:
             self._send(kind, body, to=to)
             return
+        if self.warrants is not None:
+            # D29c (SPEC §7.5a): a frame of a closed space's stream never crosses a member without read on it
+            gated = [stream for stream in self._streams_of(kind, body) if self._gated(stream[len("space:"):])]
+            hops = [relay] + [v for v in (via or []) if v != relay and v != to][:max(0, self.max_path_hops - 1)]
+            if gated and not all(self.serving_to(stream[len("space:"):], hop) == Serving.FULL
+                                 for stream in gated for hop in hops):
+                for stream in gated:
+                    if self.serving_to(stream[len("space:"):], to) != Serving.NONE:
+                        self._unroutable[stream] = self._unroutable.get(stream, 0) + 1
+                        self._withhold("relay", to, stream)
+                return
         inner = wire.encode_frame(
             wire.envelope(self.group, kind, self.identity.peer_id,
                           wire.hlc_now(self.identity.peer_id, self._now_ms()), body, to), self.identity)
@@ -2272,13 +2768,20 @@ class Peer:
         self.members[ad["issuer"]] = ad
         self._note_stay(ad["issuer"], ad, now)
         self._maintain_cards(view_changed=True)
+        if self.warrants is not None:
+            # AZ-J-01, J-09: the member's grants and the delegations its credentials prove
+            self.warrants.on_hints(ad["issuer"], ad.get("resourceHints") or {})
+            self.warrants.drain()
 
     def find(self, type_name: str):
         """Returns decoded values of known live entries of one schema type."""
         results = []
-        for dto in self.states.values():
+        agent = self.identity.agent("python")
+        for dto in list(self.states.values()):
             record = dto.get("record") or {}
             if record.get("type") == type_name and not dto.get("completed"):
+                if self.warrants is not None and not self.warrants.reads_entry(agent, dto):
+                    continue  # D29h: an entry of a closed space this peer's agent may not read
                 readable, value = self.value_of(dto)
                 if readable:
                     results.append(value)
@@ -2415,6 +2918,8 @@ class Peer:
                 self._via_seed = self._seed
                 self.resource_hints["relay.via"] = sender
                 self.introduce()
+                if self.warrants is not None:
+                    self._serving_moved()  # D29: a closed space served to the seed now gets its round
             if not relayed and self._seed is not None and env.get("to") == self.identity.peer_id \
                     and self.seed_peer == sender:
                 self._seed_confirmed_on = self._socket
@@ -2461,6 +2966,8 @@ class Peer:
             if inner is not None and inner.get("kind") != "RELAY_FRAME" and self._accepts(inner):
                 self._handle(inner, relayed=True)
         elif kind == "BLOCK_WANT":
+            if not self.serves_payload(sender, decoded["cid"]):
+                return  # D29d (SPEC §7.5a): a block a closed space's entry references goes only to its readers
             data = self.blocks.get(decoded["cid"])
             if data is not None:
                 self.send_addressed("BLOCK", wire.block_body(decoded["cid"], data), sender)
@@ -2557,88 +3064,104 @@ class Peer:
         self._founding_ready.set()
 
     def _fold(self, dto: dict) -> None:
-        if self._displaced_own and not dto.get("completed"):
-            self._stale_offered(dto)
-        if dto.get("leaseStamp") is None or dto.get("leaseValue") is None:
-            # HLC round five, 2026-11-08 (decision E7): such a state decodes, but a lease
-            # register holds nothing without its stamp and value, so the peer drops it before
-            # any judgement, with or without its record, as Java's mergeState and Ruby's
-            # fold_state do: it merges nothing, waits for nothing, and counts nothing.
-            return
-        if dto.get("record") is None:
-            self._fold_recordless(dto)
-            return
-        record = dto.get("record")
-        entry_id = record.get("entryId") if isinstance(record, dict) else None
-        if not entry_id or not _dots_bound_to_issuer(dto, record):
-            # ASF-025, as Java's ReplicatedSpace.dotsBoundToIssuer: only the entry's writer
-            # mints its dots, so a dot naming another replica is fabricated provenance. The
-            # peer drops such a state before verification and counts nothing (HLC round six,
-            # 2026-11-08, vector delta-13); a recordless state meets the rule under the record
-            # this replica holds, since it comes back here with that record.
-            return
-        if not self._verify_state(dto, record):
-            return  # unauthenticated record or forged mutable state: drop it
-        if self._refused_for_revocation(dto, record):
-            # Authentic, but its actor is revoked here (SPEC §5.6): what is already held
-            # stays as held, this state is not merged, and its stamps count nothing, since
-            # the peer judges revocation before them (HLC round five, 2026-11-08, decision E6).
-            self._acknowledge_state(dto, record)
-            return
-        # HLC round four, 2026-11-08 (decisions D1, D4, D5): after verification, as Java's
-        # ReplicatedSpace judges it, the peer refuses a state whose record, lease or signing
-        # stamp the rule refuses, or whose record or lease stamp runs more than an hour past
-        # the skew margin, and counts it once per distinct signed state; it defers a state
-        # stamped past the margin by less until its wall catches up. HLC round five,
-        # 2026-11-08 (decisions E2 and E5): the peer judges each offer afresh against its wall,
-        # so a refused far-future state merges once the wall catches up, and the memories only
-        # keep a re-offer from counting twice.
-        # HLC round six, 2026-11-08 (owner ruling F4): an agent's signedAt meets the same
-        # far-future rule as the record and lease stamps, where the certificate check dropped
-        # it unverified and uncounted past the drift bound.
-        stamps = (record.get("issued"), dto.get("leaseStamp"), dto.get("signedAt"))
-        verdict = self._stamp_verdict(stamps, stamps)
-        key = ("state", entry_id, str(record.get("issued")),
-               hashlib.sha256(self._state_view(dto, record)).digest())
-        if verdict == _DEFER:
-            self._count_deferred(key)
-            return
-        if verdict != _MERGE:
-            self._count_refused(key, verdict)
-            self._acknowledge_state(dto, record)
-            return
-        # SPEC §7.3 (v0.1.35): the door refuses a state a lagging partner offers once it is past
-        # its collection horizon here, so a collected tombstone never returns, and acknowledges
-        # the refusal for five minutes when this replica holds no state of the entry, so the
-        # partner reads the line as held and stops offering it while its own horizon is later.
-        self._observe_state_lease(dto)
-        now = self._now_ms()
-        if self.collectable_here(dto, now, self.horizon_rule(now)):
-            self.collected_reoffers_refused += 1
-            if entry_id not in self.states:
-                self._acknowledge(record.get("spaceId"), f"e:{entry_id}={digests.state_hash(dto)}",
-                                  now + COLLECTED_ACK_HOLD_MILLIS)
-            return
-        pending = self.pending_states.pop(entry_id, None)
-        self._pending_since.pop(entry_id, None)
-        # ASF-017: states JOIN, mirroring the Java CRDT — dot sets union, the
-        # lease is last-writer-wins by HLC stamp, and completed is monotone.
-        # A replayed early state (validly signed by its author) can therefore
-        # never shrink the sets, roll back the lease, or undo a completion.
-        with self._state_lock:
-            previous = self.states.get(entry_id)
-            merged = self._join(previous, dto) if previous is not None else dto
-            self.states[entry_id] = merged
-            if previous is not None:
-                self._note_joined(entry_id, previous, dto, merged)
-        if self.on_state is not None:
-            self.on_state(merged)
-        if (self.on_withdrawn is not None and previous is not None and present(previous)
-                and not present(merged) and not merged.get("completed")):
-            self.on_withdrawn(merged)
-        self._wake_fold_waiters()
-        if pending is not None:
-            self._fold_recordless(pending)
+        try:
+            if self._displaced_own and not dto.get("completed"):
+                self._stale_offered(dto)
+            if dto.get("leaseStamp") is None or dto.get("leaseValue") is None:
+                # HLC round five, 2026-11-08 (decision E7): such a state decodes, but a lease
+                # register holds nothing without its stamp and value, so the peer drops it before
+                # any judgement, with or without its record, as Java's mergeState and Ruby's
+                # fold_state do: it merges nothing, waits for nothing, and counts nothing.
+                return
+            if dto.get("record") is None:
+                self._fold_recordless(dto)
+                return
+            record = dto.get("record")
+            entry_id = record.get("entryId") if isinstance(record, dict) else None
+            if not entry_id or not _dots_bound_to_issuer(dto, record):
+                # ASF-025, as Java's ReplicatedSpace.dotsBoundToIssuer: only the entry's writer
+                # mints its dots, so a dot naming another replica is fabricated provenance. The
+                # peer drops such a state before verification and counts nothing (HLC round six,
+                # 2026-11-08, vector delta-13); a recordless state meets the rule under the record
+                # this replica holds, since it comes back here with that record.
+                return
+            if self.warrants is not None and self.warrants.has_waiting(entry_id):
+                self._judge_waiting_claims(entry_id, dto, record)
+            if not self._verify_state(dto, record):
+                return  # unauthenticated record or forged mutable state: drop it
+            if self._refused_for_revocation(dto, record):
+                # Authentic, but its actor is revoked here (SPEC §5.6): what is already held
+                # stays as held, this state is not merged, and its stamps count nothing, since
+                # the peer judges revocation before them (HLC round five, 2026-11-08, decision E6).
+                self._acknowledge_state(dto, record)
+                return
+            if self.warrants is not None and not self.warrants.admits_state(dto, record):
+                # SPEC §7.5a, AZ-E-02: the warrants refuse the act this state carries (no grant, the posture, a
+                # stamp, or no role book yet, D27). Dropped without a strike, acknowledged, and judged again when
+                # the warrants move.
+                self._acknowledge_state(dto, record)
+                self.warrants.note_acknowledged(record.get("spaceId"),
+                                                f"e:{record.get('entryId')}={digests.state_hash(dto)}")
+                return
+            # HLC round four, 2026-11-08 (decisions D1, D4, D5): after verification, as Java's
+            # ReplicatedSpace judges it, the peer refuses a state whose record, lease or signing
+            # stamp the rule refuses, or whose record or lease stamp runs more than an hour past
+            # the skew margin, and counts it once per distinct signed state; it defers a state
+            # stamped past the margin by less until its wall catches up. HLC round five,
+            # 2026-11-08 (decisions E2 and E5): the peer judges each offer afresh against its wall,
+            # so a refused far-future state merges once the wall catches up, and the memories only
+            # keep a re-offer from counting twice.
+            # HLC round six, 2026-11-08 (owner ruling F4): an agent's signedAt meets the same
+            # far-future rule as the record and lease stamps, where the certificate check dropped
+            # it unverified and uncounted past the drift bound.
+            stamps = (record.get("issued"), dto.get("leaseStamp"), dto.get("signedAt"))
+            verdict = self._stamp_verdict(stamps, stamps)
+            key = ("state", entry_id, str(record.get("issued")),
+                   hashlib.sha256(self._state_view(dto, record)).digest())
+            if verdict == _DEFER:
+                self._count_deferred(key)
+                return
+            if verdict != _MERGE:
+                self._count_refused(key, verdict)
+                self._acknowledge_state(dto, record)
+                return
+            # SPEC §7.3 (v0.1.35): the door refuses a state a lagging partner offers once it is past
+            # its collection horizon here, so a collected tombstone never returns, and acknowledges
+            # the refusal for five minutes when this replica holds no state of the entry, so the
+            # partner reads the line as held and stops offering it while its own horizon is later.
+            self._observe_state_lease(dto)
+            now = self._now_ms()
+            if self.collectable_here(dto, now, self.horizon_rule(now)):
+                self.collected_reoffers_refused += 1
+                if entry_id not in self.states:
+                    self._acknowledge(record.get("spaceId"), f"e:{entry_id}={digests.state_hash(dto)}",
+                                      now + COLLECTED_ACK_HOLD_MILLIS)
+                return
+            pending = self.pending_states.pop(entry_id, None)
+            self._pending_since.pop(entry_id, None)
+            # ASF-017: states JOIN, mirroring the Java CRDT — dot sets union, the
+            # lease is last-writer-wins by HLC stamp, and completed is monotone.
+            # A replayed early state (validly signed by its author) can therefore
+            # never shrink the sets, roll back the lease, or undo a completion.
+            with self._state_lock:
+                previous = self.states.get(entry_id)
+                merged = self._join(previous, dto) if previous is not None else dto
+                self.states[entry_id] = merged
+                if previous is not None:
+                    self._note_joined(entry_id, previous, dto, merged)
+                if self.warrants is not None:
+                    self._note_written(entry_id, dto, previous is None)  # D29i, D29d
+            if self.on_state is not None:
+                self.on_state(merged)
+            if (self.on_withdrawn is not None and previous is not None and present(previous)
+                    and not present(merged) and not merged.get("completed")):
+                self.on_withdrawn(merged)
+            self._wake_fold_waiters()
+            if pending is not None:
+                self._fold_recordless(pending)
+        finally:
+            if self.warrants is not None:
+                self.warrants.drain()  # a book or grant that counted judges the refused entries again
 
     def _stamp_verdict(self, stamps: tuple, timed: tuple) -> str:
         """What the peer does with a verified state or claim for its stamps (HLC round four,
@@ -2908,14 +3431,27 @@ class Peer:
                 self._pending_since.pop(entry_id, None)
                 self._completed_here.pop(entry_id, None)
                 self._displaced_own.pop(entry_id, None)
+                self._writer_states.pop(entry_id, None)  # D29i
+                self._drop_acked.pop(entry_id, None)
                 ref = (dto.get("record") or {}).get("payloadRef")
                 if isinstance(ref, str) and ref:
                     refs.add(ref)
+                    spaces = self._payload_spaces.get(ref)
+                    if spaces is not None:  # D29d: the space no longer references it, unless another entry does
+                        spaces.discard((dto.get("record") or {}).get("spaceId"))
             for entry_id, signed in list(self.claims.items()):
                 if entry_id not in self.states and now >= int(signed["claim"]["expiresAtMillis"]):
                     self.claims.pop(entry_id, None)
             if refs:
+                for dto in list(self.states.values()):
+                    record = dto.get("record") or {}
+                    ref = record.get("payloadRef")
+                    if ref in refs and ref in self._payload_spaces:
+                        self._payload_spaces[ref].add(record.get("spaceId"))
                 refs -= {(dto.get("record") or {}).get("payloadRef") for dto in list(self.states.values())}
+                for ref in refs:
+                    if not self._payload_spaces.get(ref, True):
+                        self._payload_spaces.pop(ref, None)
         for ref in refs:
             if ref in self.blocks:
                 self.blocks.pop(ref, None)
@@ -3117,7 +3653,31 @@ class Peer:
         except (TypeError, ValueError):
             return fallback
 
+    def _judge_waiting_claims(self, entry_id: str, dto: dict, record: dict) -> None:
+        """D50: the claims that came before this entry's record are judged now, by its writer, once the record
+        verifies, and before a completion authenticates against its holder's claim. Each one's acknowledgement
+        goes, and it is folded as if it arrived with the record."""
+        if (self.states.get(entry_id) or {}).get("record"):
+            return
+        issuer_key = dto.get("issuerPublicKey")
+        if not isinstance(issuer_key, (bytes, bytearray)) or len(issuer_key) != 32 \
+                or not wire.verify_record(record, bytes(issuer_key), dto.get("agentCertificate")):
+            return  # only a verified record names the writer
+        for signed in self.warrants.take_waiting(entry_id):
+            claim = signed.get("claim") or {}
+            line = f"c:{entry_id}={digests.claim_hash(claim)}"
+            (self._acks.get(claim.get("spaceId")) or {}).pop(line, None)
+            self.warrants.forget_acknowledged(claim.get("spaceId"), line)
+            self._fold_claim_only(entry_id, signed, arriving=dto)
+
     def _fold_claim(self, entry_id: str, signed: dict) -> None:
+        self._fold_claim_only(entry_id, signed)
+        if self.warrants is not None:
+            self.warrants.drain()
+
+    def _fold_claim_only(self, entry_id: str, signed: dict, arriving: dict | None = None) -> None:
+        """Folds one received claim. ``arriving`` is the verified state whose record is merging now, which a
+        claim that waited for its entry is judged against (D50)."""
         claim = signed["claim"]
         # The delta's decode refused a claim whose fields are of another kind, a bid that is no
         # finite double among them (ASF-033; HLC round six, 2026-11-08, owner ruling F1). The
@@ -3141,6 +3701,26 @@ class Peer:
             now = self._now_ms()
             self._acknowledge(claim.get("spaceId"), f"c:{entry_id}={digests.claim_hash(claim)}",
                               max(int(expires) + horizon.LAPSED_GRACE_MILLIS, now + COLLECTED_ACK_HOLD_MILLIS))
+            return
+        if self.warrants is not None and arriving is None and self.warrants.waits_for_entry(entry_id):
+            # D50: a take is judged by the entry's real writer, which only the record names. A claim on an entry
+            # this replica does not hold waits for it, acknowledged like other late evidence, and is judged when the
+            # record arrives (_judge_waiting_claims).
+            now = self._now_ms()
+            line = f"c:{entry_id}={digests.claim_hash(claim)}"
+            self._acknowledge(claim.get("spaceId"), line,
+                              max(int(expires) + horizon.LAPSED_GRACE_MILLIS, now + COLLECTED_ACK_HOLD_MILLIS))
+            self.warrants.note_acknowledged(claim.get("spaceId"), line)
+            self.warrants.hold_claim(entry_id, signed)
+            return
+        if self.warrants is not None and not self.warrants.admits_claim(entry_id, signed, arriving):
+            # SPEC §7.5a, AZ-E-02: the holder may not take this entry; acknowledged as R7 acknowledges a refused
+            # claim, and judged again when the warrants move
+            now = self._now_ms()
+            line = f"c:{entry_id}={digests.claim_hash(claim)}"
+            self._acknowledge(claim.get("spaceId"), line,
+                              max(int(expires) + horizon.LAPSED_GRACE_MILLIS, now + COLLECTED_ACK_HOLD_MILLIS))
+            self.warrants.note_acknowledged(claim.get("spaceId"), line)
             return
         # HLC round four, 2026-11-08 (decisions D4, D5): after verification the peer refuses
         # a claim whose stamp the rule refuses or runs more than an hour past the skew margin
@@ -3200,7 +3780,7 @@ class Peer:
         passes (HLC round six, 2026-11-08, R10), as Java's ``dropOrphanedClaims`` drops it in
         its sweep. A claim folds before its entry's state, since a completion authenticates
         against it, so a claim may come for an entry that never follows; kept, every such
-        claim stayed for good. This client runs no periodic work, so the peer prunes before it
+        claim stayed for good. No periodic work of this client prunes claims, so the peer prunes before it
         folds a space delta, never inside one, and a completion still finds the claim it
         travels with. It scans once the map has doubled since the last scan, as Ruby's
         ``prune_claims`` does, so the work stays proportional to the claims folded. A live
@@ -3267,6 +3847,10 @@ class Peer:
         holder = agent.agent_id if agent is not None else self.identity.agent(agent_name)
         if self.revocations.refuses(holder, agent.public_raw if agent else None, None):
             return None  # a revoked agent takes nothing, even locally
+        if self.warrants is not None:
+            # AZ-E-01 and §10.8 item 8: no take right in the space at all fails at once; otherwise an entry the
+            # agent may not take is no candidate
+            self.warrants.require_take(holder, space)
         space_id = space_id_local(f"{self.group}/{space}")
         deadline = self.time.monotonic() + timeout_seconds
         while self.time.monotonic() < deadline and self._running:  # a reconnect in progress is not a reason to stop
@@ -3283,6 +3867,9 @@ class Peer:
                     continue  # its block or artifact is still on its way, or its bytes are unreadable
                 if matches is not None and not matches(payload, record.get("tags") or {}):
                     continue
+                if self.warrants is not None and not (self.warrants.may_take(holder, dto)
+                                                      and self.warrants.reads_entry(holder, dto)):
+                    continue  # D29h: a candidate is one the agent may take, which it then reads
                 price = float(bid(payload)) if callable(bid) else float(bid)
                 # The list above is a snapshot, and each claim before this one waited out a
                 # settle window: judge this entry again against the claims folded since, as
@@ -3302,7 +3889,7 @@ class Peer:
                 self.claims[entry_id] = wire.merge_claims(
                     self.claims.get(entry_id), signed)
                 self._observe_lease(space_id, lease_millis)  # this take's hold counts as a lease (SPEC §7.3)
-                self._send("RUMOR", wire.rumor_body(
+                self._push_space(space, wire.rumor_body(
                     f"space:{space}", f"c:{entry_id}:{claim['stamp']}", 6,
                     wire.claim_delta(entry_id, signed)))
                 claimed = True
@@ -3315,8 +3902,12 @@ class Peer:
                 # Only a claim still live wins (SPEC §7.4), as Java's tryTakeOnce and the TypeScript
                 # take judge it: a claim that lapsed during a late wake is free for any taker already,
                 # so returning it would hand out an entry this peer no longer holds.
+                # The winner must be this take's own claim, told apart by its stamp: two takes by one
+                # holder on one peer publish claims of the same holder and epoch, and both would win
+                # (2026-12-06, the model server's two workers; srad/model-wire-clients.md).
                 if winner and winner.get("holder") == holder \
                         and int(winner.get("epoch")) == epoch \
+                        and winner.get("stamp") == claim.get("stamp") \
                         and int(winner.get("expiresAtMillis", 0)) > self._now_ms() \
                         and present(self.states.get(entry_id) or {}):
                     return entry_id
@@ -3402,7 +3993,7 @@ class Peer:
                     due.append((space, entry_id, signed, offers))
         for space, entry_id, signed, offers in due:
             self.displaced_reoffers += 1
-            self._send("RUMOR", wire.rumor_body(
+            self._push_space(space, wire.rumor_body(
                 f"space:{space}", f"c:{entry_id}:reoffer:{offers}:{now}", 6, wire.claim_delta(entry_id, signed)))
 
     def _displaced_gone(self, entry_id: str, claim: dict, now: int) -> bool:
@@ -3473,13 +4064,16 @@ class Peer:
             if not present(dto):
                 raise ValueError(f"{entry_id} is not held here: it is completed or withdrawn")
             self.require_held(entry_id, agent=agent, holder=holder, epoch=epoch)
+            if self.warrants is not None:
+                taker = holder or (agent.agent_id if agent is not None else (self._claim_of(entry_id) or {}).get("holder"))
+                self.warrants.require_entry(str(taker), "TAKE", dto, "complete")
             dto["completed"] = True
             dto = wire.sign_state(dto, self.identity, agent, self._now_ms())
             self.states[entry_id] = dto
         proof = self.claims.get(entry_id)
         if proof is not None:
             self._note_completed(space, entry_id, proof)
-        self._send("RUMOR", wire.rumor_body(
+        self._push_space(space, wire.rumor_body(
             f"space:{space}", f"d:{entry_id}", 6,
             cbor.dumps({"state": dto,
                         "claimEntry": entry_id if proof else None,
@@ -3513,6 +4107,8 @@ class Peer:
             current = horizon.lease_expiry(dto)
             if not present(dto) or current <= now_ms:
                 raise ValueError(f"{entry_id} cannot be renewed: it is completed, withdrawn or lapsed here")
+            if self.warrants is not None:
+                self.warrants.require_entry(issuer, "WRITE", dto, "renew")  # a renewal follows write ... own (D6)
             expiry = horizon.renewed_expiry(current, now_ms, lease_millis)
             if expiry == current:
                 return False  # the lease already runs that long, and a renewal never shortens it
@@ -3521,7 +4117,7 @@ class Peer:
             dto = wire.sign_state(dto, self.identity, agent, now_ms)
             self.states[entry_id] = dto
         self._observe_state_lease(dto)
-        self._send("RUMOR", wire.rumor_body(
+        self._push_space(space, wire.rumor_body(
             f"space:{space}", f"r:{entry_id}:{now_ms}", 6,
             cbor.dumps({"state": dto, "claimEntry": None, "claim": None})))
         return True
@@ -3559,7 +4155,7 @@ class Peer:
                                       current["holder"], current["bid"], expiry)
             proof = wire.signed_claim(renewed, self.identity, agent)
             self.claims[entry_id] = wire.merge_claims(self.claims.get(entry_id), proof)
-        self._send("RUMOR", wire.rumor_body(
+        self._push_space(space, wire.rumor_body(
             f"space:{space}", f"c:{entry_id}:renew:{now_ms}", 6, wire.claim_delta(entry_id, proof)))
         return True
 
@@ -3607,9 +4203,15 @@ class Peer:
             self.states[entry_id] = dto
         if self.on_withdrawn is not None:
             self.on_withdrawn(dto)
-        self._send("RUMOR", wire.rumor_body(
+        self._push_space(space, wire.rumor_body(
             f"space:{space}", f"x:{entry_id}:{now_ms}", 6,
             cbor.dumps({"state": dto, "claimEntry": None, "claim": None})))
+
+
+def _issuer_peer(record: dict) -> str | None:
+    """The peer of a record's issuer (``<peer>/<agent>``)."""
+    issuer = record.get("issuer")
+    return issuer.partition("/")[0] if isinstance(issuer, str) else None
 
 
 def _dots_bound_to_issuer(dto: dict, record: dict) -> bool:

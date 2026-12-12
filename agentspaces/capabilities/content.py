@@ -1219,6 +1219,8 @@ class Content:
             if f is not None:
                 f.on_reject(sender, msg)
         elif t == MANIFEST_WANT:
+            if not self._serves_payload(sender, msg.get("root")):
+                return  # D29d (SPEC §7.5a): nor its manifest
             m = self.store.manifest(msg.get("root"))
             if m is not None:
                 self.send(sender, manifest_reply(m["root"], cbor.dumps(m)))
@@ -1239,6 +1241,9 @@ class Content:
         m = self.store.manifest(root)
         if m is None:
             return self._reject(sender, want, REASON_UNKNOWN_ROOT)
+        if not self._serves_payload(sender, root):
+            # D29d (SPEC §7.5a): a blob a closed space references goes only to that space's readers
+            return self._reject(sender, want, REASON_POLICY)
         if self.may_serve is not None and not self.may_serve(sender, m):
             return self._reject(sender, want, REASON_POLICY)
         if m.get("sealing") != SEALING_NONE:
@@ -1251,6 +1256,11 @@ class Content:
             return self._reject(sender, want, REASON_NOT_HELD)
         self.bytes_served += len(data)
         self.send(sender, piece(root, want["index"], want["offset"], data, want["req"]))
+
+    def _serves_payload(self, sender: str, root) -> bool:
+        """D29d: whether the peer serves a root a closed space's entry references to this member."""
+        serves = getattr(self.peer, "serves_payload", None)
+        return serves is None or serves(sender, root)
 
     def _reject(self, sender: str, want: dict, reason: int) -> None:
         self.wants_refused += 1

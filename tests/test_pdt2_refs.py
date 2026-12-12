@@ -167,6 +167,11 @@ def test_a_base_walk_reads_the_chain_past_versions_whose_entries_are_gone():
         clock.advance(CANCEL_GRACE_MS)
         a.tick()
     assert [h["root"] for h in _heads(pb, "facts")] == [roots[2]], "the writer cancelled its superseded heads"
+    # the cancelled entries are gone here (their tombstones collected): a reader records every head entry it folds,
+    # live or not, as Java's onEvent does, so only a version whose entry it never held is known by its vg node alone
+    for entry_id in [i for i, dto in pb.states.items()
+                     if (dto.get("record") or {}).get("type") == PREF_TYPE and not present(dto)]:
+        del pb.states[entry_id]
     reader = b.map_ref("facts")
     assert reader.deref().get("k") == 2
     walk, ends_at_first = reader._walk(roots[2], [pa.identity.peer_id])

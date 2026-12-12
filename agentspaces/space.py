@@ -630,6 +630,13 @@ class Space:
     peer-signed agent otherwise."""
 
     def __init__(self, peer, name: str, agent=None, agent_name: str = "python"):
+        warrants = getattr(peer, "warrants", None)
+        if warrants is not None:
+            # AZ-E-04 (SPEC §7.5a): a peer that may neither read nor write a closed space attaches no replica of it
+            refused = warrants.refuses_attach(name)
+            if refused is not None:
+                from .warrants import SpaceAdmissionError
+                raise SpaceAdmissionError(refused)
         self.peer = peer
         self.name = name
         self.agent = agent
@@ -693,6 +700,49 @@ class Space:
     def _mine(self, dto: dict) -> bool:
         return (dto.get("record") or {}).get("spaceId") == self._space_id()
 
+    @property
+    def agent_id(self) -> str:
+        """The agent this view acts and reads as."""
+        return self.agent.agent_id if self.agent is not None else self.peer.identity.agent(self.agent_name)
+
+    def _readable(self, operation: str = "read"):
+        """D29h (SPEC §7.5a *Read secrecy*): None when this view's agent reads every entry (every space but a
+        warranted group's ``closed`` one); else the test of each state. An agent that may read no entry of the
+        space is refused at once (``warrants.SpaceAdmissionError``), naming what it needs, and counted."""
+        warrants = getattr(self.peer, "warrants", None)
+        if warrants is None:
+            return None
+        return warrants.readable(self.agent_id, self.name, operation)
+
+    def _reads_event(self, dto: dict) -> bool:
+        """D29h: whether this view's agent may read the entry an event is about."""
+        warrants = getattr(self.peer, "warrants", None)
+        return warrants is None or warrants.reads_entry(self.agent_id, dto)
+
+    def drop_box(self) -> bool:
+        """Whether this peer's replica of the space is a drop box (D29b): it may write the closed space and may
+        not read it."""
+        return self.peer.drop_box(self.name)
+
+    @property
+    def drop_box_answers(self) -> int:
+        """Answers this replica gave a reader as a drop box (D29b)."""
+        return self.peer.drop_box_answers(self.name)
+
+    def serving_to(self, member: str) -> str:
+        """How this replica serves the space to a member now (D29, ``warrants.Serving``)."""
+        return self.peer.serving_to(self.name, member)
+
+    def acknowledgements_for(self, member: str) -> bytes:
+        """The acknowledgements this replica offers a drop box's writer (D29b, D29i)."""
+        return self.peer.acknowledgements_for(self.name, member)
+
+    def known_entries(self) -> int:
+        """The entries this replica holds, whether or not its agent may read them (D29h judges reads per
+        agent)."""
+        sid = self._space_id()
+        return sum(1 for dto in list(self.peer.states.values()) if (dto.get("record") or {}).get("spaceId") == sid)
+
     # ---------------------------------------------------------------- verbs
 
     def write(self, value, lease="10m", tags: dict | None = None) -> str:
@@ -701,13 +751,17 @@ class Space:
                                      agent=self.agent, tags=tags)
 
     def entries(self, template: Template, limit: int = 100, include_taken: bool = True) -> list[Entry]:
-        """Every live entry matching the template, with its metadata."""
+        """Every live entry matching the template, with its metadata. On a warranted group's ``closed`` space
+        only the entries this view's agent may read (D29h); an agent that may read none is refused at once."""
+        may_read = self._readable("read")
         now_ms = self.peer._now_ms()
         found = []
         for entry_id, dto in list(self.peer.states.items()):
             record = dto.get("record") or {}
             if record.get("type") != template.schema or not self._mine(dto) or not present(dto):
                 continue  # completed, or withdrawn by a cancel (core cancel events, 2026-11-09)
+            if may_read is not None and not may_read(dto):
+                continue  # D29h: an entry this agent may not read
             lease = lease_of(dto)
             if int(lease.get("expiresAtMillis", 0)) <= now_ms:
                 continue
@@ -828,6 +882,8 @@ class Space:
                 continue
             if record.get("type") != template.schema or not template.matches(payload, tags):
                 continue
+            if not self._reads_event(dto):
+                continue  # D29h: an event about an entry this view's agent may not read
             with self._lock:
                 # the reader thread and the sweep thread both deliver EXPIRED, for a cancel and for
                 # a lapse: one judges the mark (core cancel events, 2026-11-09)
