@@ -192,8 +192,7 @@ every holder at once, verified before they are stored or served.
 ```python
 from agentspaces.capabilities import Content, FileStore, Pipes
 
-content = Content(Pipes(peer), Space(peer, "content"), FileStore("/var/lib/aspace/content"))
-content.run()                                   # ticks the scheduler on a thread
+content = Content(Pipes(peer), Space(peer, "content"), FileStore("/var/lib/aspace/content"))   # schedules itself
 manifest = content.publish("weights.bin", name="weights.bin")   # bytes or a path
 fetch = content.fetch(manifest["root"])         # from the seed and, through it, every other holder
 if fetch.wait(600):
@@ -209,6 +208,20 @@ it once its bytes are here (`Peer.payload_of`: never a block on the
 network). A holding's `via` names the relay a holder sits behind; the
 scheduler orders sources by hops. `tests/test_content.py` pins the golden
 vectors and runs the swarm in process.
+
+The swarm schedules itself, as Java's content swarm does on its node loop.
+When it is made it starts one loop, which runs only the work that is due
+and then sleeps on the peer's time source until the next deadline. A
+deadline is a request's timeout, a re-read of the holdings, a holding's
+renewal, or one of the tree exchange's. A new fetch, an incoming want or
+manifest, and a new holding or manifest in the `content` space wake it at
+once. There is no fixed interval and no `run()`. An idle swarm wakes only
+for its deadlines and a 30 s backstop, and counts a wake the backstop had
+to make up for (`content.loop.backstop_found`). The process watchdog
+restarts the loop if its thread dies, and `content.close()` stops it.
+The tree exchange's timed work belongs to this loop, not to the PDT
+facade's, so one loop drives it. `content.tick()` still runs all the work
+at once, for a test.
 
 ## Application cards: origin, formats, and the spill
 
@@ -295,8 +308,7 @@ from agentspaces.capabilities import Content, MemoryStore, Pipes
 from agentspaces.pdt import Pdt, NodeStore, PBlob
 
 content = Content(Pipes(peer), Space(peer, "content"), MemoryStore())
-pdt = Pdt(content, Space(peer, "pdt"), NodeStore("/var/lib/aspace/pdt"))
-pdt.run()                                        # ticks the exchange and the refs on a thread
+pdt = Pdt(content, Space(peer, "pdt"), NodeStore("/var/lib/aspace/pdt"))   # schedules itself; nothing to tick
 facts = pdt.map_ref("facts")
 facts.swap(lambda m: m.assoc("alpha", 1).assoc("beta", [1, 2, 3]))
 print(facts.deref().to_dict(), facts.heads()[0].seq)
@@ -312,7 +324,23 @@ holds (`follow="full"`, the default) or loads nodes on access
 a signed, leased entry with the tags `name` and `root`. A Python writer
 renews its live heads at half-life and cancels each superseded head of its
 own two seconds after a newer head replaced it (`Peer.cancel_entry`), unless
-a fork still walks through it. The peer
+a fork still walks through it.
+
+The facade schedules itself, as the Java `Pdt` does on its node loop. When
+it is made it starts one loop that runs only the work that is due, then
+sleeps on the peer's time source until the next deadline: a head's renewal,
+a cancel grace, a failed fetch's retry, a fetch's timeout, a push's grace.
+A change to the ref space wakes it at once, and so does a fetch that starts
+or ends. There is no fixed interval. An idle facade wakes only for its
+deadlines and a 30 s backstop, and counts a wake the backstop had to make
+up for (`pdt.loop.backstop_found`). The process watchdog restarts the loop
+if its thread dies, and `pdt.close()` stops it. `pdt.tick()` still runs
+all the work at once, for a test on a pinned clock or `VirtualTime`. An
+application never needs to call it. `pdt.run()` is kept for older code and
+does nothing more. A renewal that fails while the head is still live is
+tried again a second later (a quarter of the half-lease when that is
+shorter), as Java's `Refs` retries it. The head is dropped only once its
+lease has lapsed. The peer
 advertises the `wire.recordless` hint and accepts a renew, cancel, or
 complete without its record. `tests/test_pdt_swarm.py` runs two
 peers in process: a delta fetch with a held base receives exactly the

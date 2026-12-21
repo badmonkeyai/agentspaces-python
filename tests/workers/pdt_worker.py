@@ -91,8 +91,6 @@ def main() -> int:
     peer.connect(host, int(port))
     content = Content(Pipes(peer), Space(peer, content_space), MemoryStore())
     pdt = Pdt(content, Space(peer, ref_space), NodeStore(), load_timeout=15.0)
-    content.run(0.1)
-    pdt.run(0.1)
     time.sleep(1.0)
     peer.pull_ads()
     peer.pull_space(content_space)

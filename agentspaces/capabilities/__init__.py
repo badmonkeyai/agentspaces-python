@@ -23,10 +23,18 @@ over the peer's PIPE_DATA pipes, in the protocols the Java providers speak.
   leader and observes the commit through the space.
 - ``connect``: the agent side of the connector protocol (``aspace:cap/data-query``
   and ``aspace:cap/asset-invoke``, JS-C-14): ``DataQueryClient.fetch`` pull-once
-  by canonical hash, ``connect.invoke`` of one operation through an AssetCard.
+  by canonical hash, ``DataQueryClient.items`` for typed items, ``connect.invoke``
+  of one operation through an AssetCard.
+- ``schemas``: schema cards resolved and verified (``SchemaCards``, SPEC §6.1a),
+  and the connector half: ``ConnectorRuntime`` answers queries and invocations,
+  ``ConnectorHost`` also serves its typed assets' schema cards by query.
+- ``schema_forms``: the canonical forms beside JSON Schema (Malli, Avro, Iceberg,
+  CSVW) and the JSON Schema each maps to.
+- ``hitl``: the desk's approval gate of an operation a card holds for a person.
+- ``content``: the content swarm's client and stores.
 
-The Raft voter, the fleet-wide join modes, reduces, and the connector runtime
-stay in Java (and TypeScript)."""
+The Raft voter, the fleet-wide join modes, and reduces stay in Java (and
+TypeScript)."""
 
 from . import connect, ordered
 from .pipes import Pipes

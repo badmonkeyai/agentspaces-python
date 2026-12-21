@@ -235,9 +235,13 @@ def test_the_sweep_waits_for_the_next_lapse_and_raises_expired_when_virtual_time
 def test_with_nothing_due_the_sweep_waits_for_its_backstop_and_a_burst_of_changes_wakes_it_once():
     vt = VirtualTime(start_wall_ms=T)
     peer = VPeer(vt)
-    Space(peer, "tasks")
+    space = Space(peer, "tasks")
     sweeper = peer._sweeper
     assert sweeper.next_wait() == pytest.approx(30.0)
+    # A space opened with no holder in view turns caught up at the lone bound, 30 s (SPEC §7.3); past it
+    # nothing is due but the backstop.
+    vt.advance(30.0)
+    assert _until(lambda: space.replica_state() == "CAUGHT_UP")
     vt.advance(0.25)
     assert _until(lambda: sweeper.runs >= 2)
     vt.advance(1.0)  # a while since the last run

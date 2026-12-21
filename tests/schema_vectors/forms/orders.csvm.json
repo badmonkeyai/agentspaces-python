@@ -1,0 +1,14 @@
+{
+  "@context": ["http://www.w3.org/ns/csvw", {"@language": "en"}],
+  "url": "orders.csv",
+  "tableSchema": {
+    "columns": [
+      {"name": "id", "titles": ["Order id", "id"], "datatype": "integer", "required": true},
+      {"name": "placed", "datatype": {"base": "date", "format": "yyyy-MM-dd"}},
+      {"name": "amount", "datatype": {"base": "decimal", "minimum": 0}},
+      {"name": "status", "datatype": {"base": "string", "format": "^(?:OPEN|CLOSED)$"}},
+      {"name": "row", "virtual": true, "datatype": "string"}
+    ],
+    "primaryKey": "id"
+  }
+}

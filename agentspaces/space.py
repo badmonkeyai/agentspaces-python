@@ -41,6 +41,7 @@ from typing import Any, Callable
 
 from . import cbor
 from .peer import lease_of, present
+from .catchup import CAUGHT_UP, LOCAL_STATUS, ReplicaStatus
 from .timesource import SYSTEM
 
 # ----------------------------------------------------------------- durations
@@ -415,6 +416,15 @@ class Taken:
         self.space.peer.require_held(self.entry_id, agent=self.space.agent, holder=self.holder, epoch=self.epoch)
         if not present(self.space.peer.states.get(self.entry_id) or {}):
             raise ValueError(f"{self.entry_id} is not held here: it is completed or withdrawn")
+        if self.space.peer.acknowledges_displaced(self.entry_id, self.holder, self.epoch):
+            # Rule two of the settle guarantee (SPEC §7.4): the holder this take displaced completed the entry,
+            # so this take acknowledges that completion, with none of its own result, and raises as a lapsed
+            # take does.
+            self.space.peer.complete_entry(self.space.name, self.entry_id, agent=self.space.agent,
+                                           holder=self.holder, epoch=self.epoch)
+            self._completed = True
+            raise ValueError(f"the take of {self.entry_id} acknowledged a displaced holder's completion; "
+                             "no result written")
         result_id = None
         if result is not None:
             target = result_space or self.space
@@ -591,6 +601,21 @@ class _Sweeper:
             peer._collect_if_due()  # the tombstone collection of SPEC §7.3 rides on the sweep
         except Exception:  # noqa: BLE001
             pass
+        try:
+            if getattr(peer, "_catch_ups", None):
+                peer.run_catch_ups()  # the caught-up rule's lone bound and ceiling (SPEC §7.3)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if getattr(peer, "_displaced_pulls", None):
+                peer._run_displaced_pulls()  # the winner's targeted rounds toward displaced holders (SPEC §9.4)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if hasattr(peer, "update_standing"):
+                peer.update_standing()  # the space.catching hint, at most one change a second (step 2)
+        except Exception:  # noqa: BLE001
+            pass
         for space in list(getattr(peer, "_agentspaces_spaces", ())):
             try:
                 space._sweep()
@@ -618,6 +643,17 @@ class _Sweeper:
             collection = None
         if collection is not None:
             due.append(max(0.0, (collection - now_ms) / 1000))
+        catch_ups = getattr(peer, "_catch_ups", None)
+        for catch_up in list(catch_ups.values()) if catch_ups else ():
+            at = catch_up.next_deadline_ms()
+            if at is not None:
+                due.append(max(0.0, (at - peer._catch_up_clock_ms()) / 1000))
+        standing = peer.next_standing_ms() if hasattr(peer, "next_standing_ms") else None
+        if standing is not None:
+            due.append(max(0.0, (standing - peer._catch_up_clock_ms()) / 1000))
+        pull = peer.next_displaced_pull_s() if hasattr(peer, "next_displaced_pull_s") else None
+        if pull is not None:
+            due.append(max(0.0, pull - getattr(peer, "time", SYSTEM).monotonic()))
         return max(0.0, min(due))
 
 
@@ -629,7 +665,7 @@ class Space:
     completion that agent's own attested record; ``agent_name`` names the
     peer-signed agent otherwise."""
 
-    def __init__(self, peer, name: str, agent=None, agent_name: str = "python"):
+    def __init__(self, peer, name: str, agent=None, agent_name: str = "python", caught_up=None):
         warrants = getattr(peer, "warrants", None)
         if warrants is not None:
             # AZ-E-04 (SPEC §7.5a): a peer that may neither read nor write a closed space attaches no replica of it
@@ -651,7 +687,13 @@ class Space:
         # then if the entry is still live, or COMPLETED alone if it completed meanwhile (SPEC
         # §7.2, v0.1.35, completed on arrival; Java's payloadArrived).
         self._awaiting: dict[str, bool] = {}
+        #: Told, with no argument, of every change to this space here (``on_change_signal``).
+        self._change_signals: list[Callable[[], None]] = []
         self._install()
+        # The caught-up state (SPEC §7.3): one per space name on the peer, shared by every Space over it.
+        # ``caught_up`` (a ``CaughtUpSettings``) applies when this Space opens it; the peer's otherwise.
+        opener = getattr(peer, "replica_catch_up", None)
+        self._catch_up = opener(name, caught_up) if opener is not None else None
 
     # the fold hooks: one dispatcher per peer, shared by every Space over it
     def _install(self) -> None:
@@ -844,6 +886,64 @@ class Space:
         self._wake_sweep()
         return subscription
 
+    def on_change_signal(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Calls ``listener()`` whenever an entry of this space changes here: a state folds (a write, this peer's own
+        included, a renewal another peer sent, a completion), an entry is withdrawn, or a claim folds, as Java's
+        ``ReplicatedSpace.onChangeSignal``. It is a signal to look again, not an event: it carries nothing, may come for
+        a change the listener does not care about, and runs on the thread that folded, so it returns at once (the
+        PDT facade's loop wakes on it, AS-110). Returns the function that removes it."""
+        self._change_signals.append(listener)
+
+        def remove() -> None:
+            try:
+                self._change_signals.remove(listener)
+            except ValueError:
+                pass
+        return remove
+
+    # the caught-up state (SPEC §7.3, srad/replica-caught-up.md §3.1)
+
+    def replica_state(self) -> str:
+        """``"CATCHING_UP"`` until this replica earned the rule's evidence, then ``"CAUGHT_UP"`` (sticky, save a
+        re-arm after the view was empty for ``rearm_ms``). A space with no replication answers ``"CAUGHT_UP"``."""
+        return self._catch_up.state if self._catch_up is not None else CAUGHT_UP
+
+    def replica_status(self) -> ReplicaStatus:
+        """The state with its reason (``LOCAL``, ``PENDING``, ``COVERED``, ``ALONE``, ``CEILING``), since when on the
+        wall clock, the covering holders and the holders in view, and how the last transition came about."""
+        return self._catch_up.status() if self._catch_up is not None else LOCAL_STATUS
+
+    def on_caught_up(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Runs ``listener()`` once, when this replica is caught up: at once on the caller's thread when it is
+        already, else on the thread that made the transition, with no lock of the space held (it may call back
+        into the space, and must not block). Returns the function that removes it if it has not run. A listener
+        that raises is logged and dropped."""
+        if self._catch_up is None:
+            listener()
+            return lambda: None
+        return self._catch_up.on_caught_up(listener)
+
+    def on_replica_state(self, listener: Callable[[str], None]) -> Callable[[], None]:
+        """Calls ``listener(state)`` on every transition, re-arms included, under the thread rule of
+        ``on_caught_up``. Returns the function that removes it."""
+        if self._catch_up is None:
+            return lambda: None
+        return self._catch_up.on_state(listener)
+
+    def await_caught_up(self, timeout="30s") -> bool:
+        """Waits until this replica is caught up or ``timeout`` passes on the peer's time source; returns whether
+        it is caught up. A timeout is an ordinary outcome: it answers False and never raises."""
+        if self._catch_up is None:
+            return True
+        return self._catch_up.await_caught_up(None if timeout is None else duration_millis(timeout) / 1000)
+
+    def _signal_change(self) -> None:
+        for listener in list(self._change_signals):
+            try:
+                listener()
+            except Exception:  # noqa: BLE001 - a listener's fault never stops a fold
+                pass
+
     def _wake_sweep(self) -> None:
         sweeper = getattr(self.peer, "_sweeper", None)
         if sweeper is not None:
@@ -921,6 +1021,7 @@ class Space:
         its way, WRITTEN waits for it (``_awaiting``)."""
         if not self._mine(dto):
             return
+        self._signal_change()
         entry_id = (dto.get("record") or {}).get("entryId")
         if dto.get("completed"):
             if self._deliver(dto, COMPLETED, fetch=False):
@@ -935,12 +1036,14 @@ class Space:
         """EXPIRED for a cancel that withdrew an entry present here, the kind Java's ReplicatedSpace and
         LocalSpace raise for a cancel, once per entry with the sweep's (core cancel events, 2026-11-09)."""
         if self._mine(dto):
+            self._signal_change()
             self._deliver(dto, EXPIRED)
 
     def _on_claim(self, entry_id: str, signed: dict) -> None:
         dto = self.peer.states.get(entry_id)
         if dto is None or not self._mine(dto) or not present(dto):
             return
+        self._signal_change()
         self._deliver(dto, TAKEN)
 
     def _payloads_arrived(self) -> None:

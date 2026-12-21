@@ -399,9 +399,11 @@ def test_join_invite_derives_the_golden_credential_and_carries_it_as_the_join_hi
         assert peer.founding == cbor.loads(base64.b64decode(GOLDEN["founding_cbor_base64"]))
         _wait(lambda: len(seed.frames) >= 2)
         ad = _self_ad(seed)
-        # the join credential beside the wire hints this client advertises (PD-L-04)
+        # the join credential beside the wire hints this client advertises (PD-L-04), and its catch-up
+        # standing (SPEC §7.3): no space opened yet, so every space counts as catching up
         assert ad["resourceHints"] == {"aspace:join": GOLDEN["credential"], "wire.appcard": "2",
-                                       "wire.horizon": "1", "wire.recordless": "1"}
+                                       "wire.horizon": "1", "wire.recordless": "1",
+                                       "space.standing": "1", "space.catching": "*"}
         assert ad["issuer"] == GOLDEN["candidate_peer_id"] and ad["group"] == GOLDEN["group_id"]
         # The hint is bound into the signed advertisement bytes.
         signed = cbor.loads(cbor.loads(next(e for e in seed.envelopes if e["kind"] == "RUMOR")["body"])["payload"])

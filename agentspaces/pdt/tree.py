@@ -53,13 +53,13 @@ import hashlib
 import os
 import random
 import threading
-import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
 from .. import cbor
 from ..capabilities import content as swarm
+from ..timesource import SYSTEM
 from . import cids, dcz, nodes, sync
 
 NODE_WANT, NODES, TREE_WANT, TREE_END, CHALLENGE = 8, 9, 10, 11, 12
@@ -81,6 +81,15 @@ TREES_VERSION = "1"
 PDT_PARAMETER = "pdt"
 PDT_LEVEL = "2"
 HINT_RECORDLESS = "wire.recordless"
+#: A deadline for a check that passes only strictly past its limit (``now - since > limit``) lies this far past the
+#: limit, so the run at the deadline finds the work due rather than run for nothing (the event-driven PDT, AS-110).
+_AFTER_S = 0.001
+#: How often the holding of a held root that is still filling is walked and rewritten when its count moved; the
+#: holding of every held root is renewed after HOLDING_RENEW_S (``Trees._refresh_holding``).
+HOLDING_WALK_S = 10.0
+HOLDING_RENEW_S = 50.0
+#: How often this peer's content-swarm advertisement is published again.
+READVERTISE_S = 300.0
 
 
 # ------------------------------------------------------------------ messages
@@ -392,7 +401,7 @@ class TreeFetch:
         self.round_trips = 0
         self.duplicates = 0
         self.foreign_refused = 0
-        self.started = time.monotonic()
+        self.started = self.trees.monotonic()
         self.sources_read_at = 0.0
         self.trace: list[str] = []
         self._lock = threading.RLock()
@@ -452,7 +461,7 @@ class TreeFetch:
     def _finish(self, failure: str | None = None) -> None:
         self.failure = failure
         self._note(f"{'failed: ' + failure if failure else 'complete'}: {len(self.verified)} nodes, "
-                   f"{self.bytes_received} bytes in {int((time.monotonic() - self.started) * 1000)} ms, "
+                   f"{self.bytes_received} bytes in {int((self.trees.monotonic() - self.started) * 1000)} ms, "
                    f"{self.requests} requests, {self.round_trips} round trips")
         for r in list(self.outstanding.values()):
             r.source.in_flight = max(0, r.source.in_flight - 1)
@@ -474,7 +483,7 @@ class TreeFetch:
         with self._lock:
             if self.done.is_set():
                 return
-            now = time.monotonic()
+            now = self.trees.monotonic()
             self._time_out(now)
             if now - self.sources_read_at >= 2.0:
                 self._refresh_sources()
@@ -484,17 +493,34 @@ class TreeFetch:
             if self.timeout is not None and now - self.started > self.timeout and self._stalled():
                 self._finish(f"no reachable holder answered for {self.root or self.bare} within {self.timeout:.1f} s")
 
+    def next_due(self) -> float | None:
+        """When ``tick`` next has work, on the trees' monotonic clock (the event-driven PDT, AS-110; Java's
+        ``TreeFetch`` deadlines): the first request that times out, the next read of the holders (every 2 s while the
+        fetch runs, so a holder that appeared or came back off its bench is asked), and the fetch's own timeout.
+        None once done. Answers drive the fetch from the frames that bring them, so they need no deadline here; the
+        end of the fetch tells the trees' listeners (``Trees.listeners``)."""
+        with self._lock:
+            if self.done.is_set():
+                return None
+            due = self.sources_read_at + 2.0
+            for r in self.outstanding.values():
+                limit = max(self.MIN_TIMEOUT_S, 8 * r.source.srtt_ms / 1000 if r.source.srtt_ms > 0 else 0)
+                due = min(due, r.sent_at + limit + _AFTER_S)  # a request times out once strictly past its limit
+            if self.timeout is not None and self.trees.monotonic() <= self.started + self.timeout:
+                due = min(due, self.started + self.timeout + _AFTER_S)
+            return due
+
     def _stalled(self) -> bool:
         if self.outstanding:
             return False
-        now = time.monotonic()
+        now = self.trees.monotonic()
         usable = [s for s in self.sources.values() if s.dropped_until <= now]
         if not usable:
             return True
         return all(all(s.lacks(c, now) for s in usable) for c in self.frontier_set) if self.frontier_set else True
 
     def _refresh_sources(self) -> None:
-        self.sources_read_at = time.monotonic()
+        self.sources_read_at = self.trees.monotonic()
         candidates: list[tuple[str, list | None]] = []
         if self.bare is None:
             for h in self.trees.holders(self.root):
@@ -589,7 +615,7 @@ class TreeFetch:
         if not self.outstanding and not self.frontier and self._is_complete():
             self._finish()
             return
-        now = time.monotonic()
+        now = self.trees.monotonic()
         ranked = self._ranked(now)
         if not ranked:
             return
@@ -659,7 +685,7 @@ class TreeFetch:
 
     def _send_node_want(self, s: _Source, batch: list[str], depth: int) -> None:
         req = self.trees.next_req()
-        self.outstanding[req] = _Request(req, s, "nodes", list(batch), time.monotonic(), depth)
+        self.outstanding[req] = _Request(req, s, "nodes", list(batch), self.trees.monotonic(), depth)
         self.asked.update(batch)
         s.in_flight += 1
         self.requests += 1
@@ -668,7 +694,7 @@ class TreeFetch:
 
     def _send_tree_want(self, s: _Source, subtree: str, depth: int) -> None:
         req = self.trees.next_req()
-        self.outstanding[req] = _Request(req, s, "tree", [subtree], time.monotonic(), depth)
+        self.outstanding[req] = _Request(req, s, "tree", [subtree], self.trees.monotonic(), depth)
         self.asked.add(subtree)
         s.in_flight += 1
         self.requests += 1
@@ -693,12 +719,12 @@ class TreeFetch:
                 self._note(f"a NODES from {sender[:10]} could not be opened; request released, source backed off")
                 self.outstanding.pop(r.req)
                 s.in_flight = max(0, s.in_flight - 1)
-                s.dropped_until = time.monotonic() + self.DROP_S
+                s.dropped_until = self.trees.monotonic() + self.DROP_S
                 self.trees.nodes_unopenable += 1
                 self._release(r)
                 self._schedule()
                 return
-            rtt = (time.monotonic() - r.sent_at) * 1000
+            rtt = (self.trees.monotonic() - r.sent_at) * 1000
             s.srtt_ms = rtt if s.srtt_ms < 0 else (s.srtt_ms * 7 + rtt) / 8
             s.timeouts = 0
             for data in node_list:
@@ -714,7 +740,7 @@ class TreeFetch:
                         return self._strike(r, struck)
             if r.kind == "nodes":
                 missing = msg.get("missing")
-                now = time.monotonic()
+                now = self.trees.monotonic()
                 if missing is not None:
                     for c in missing:
                         if c in r.cids and c not in r.matched:
@@ -793,7 +819,7 @@ class TreeFetch:
                 if cids.parse(candidate).digest == digest:
                     for skipped in r.cids[r.pointer:p]:
                         if skipped not in r.matched:
-                            r.source.lack(skipped, time.monotonic())
+                            r.source.lack(skipped, self.trees.monotonic())
                     r.pointer = p + 1
                     r.matched.add(candidate)
                     return candidate
@@ -871,10 +897,10 @@ class TreeFetch:
                     self.outstanding.pop(req)
                     s.in_flight = max(0, s.in_flight - 1)
                     if msg.get("reason") in (swarm.REASON_OVER_BUDGET, swarm.REASON_POLICY):
-                        s.dropped_until = time.monotonic() + self.DROP_S
+                        s.dropped_until = self.trees.monotonic() + self.DROP_S
                     else:
                         for c in r.cids:
-                            s.lack(c, time.monotonic())
+                            s.lack(c, self.trees.monotonic())
                     self._release(r)
                     break
             self._schedule()
@@ -930,7 +956,14 @@ class Trees:
         self.sessions: dict[int, sync.SketchSession] = {}
         self.advertised_at = 0.0
         self._lock = threading.Lock()
+        #: Told, with no argument, when a fetch starts or ends and when a root is held (AS-110): the content swarm's
+        #: loop, which runs the exchange's due work, wakes on it to judge its deadlines again, and so does the PDT
+        #: facade's loop, whose refs settle a finished fetch. A listener returns at once.
+        self.listeners: list[Callable[[], None]] = []
         content.trees = self
+        wake = getattr(content, "wake", None)
+        if wake is not None:
+            self.listeners.append(wake)  # the content swarm's loop owns the exchange's deadlines (``Content.next_due``)
         if advertise and hasattr(self.peer, "publish_ad"):
             self.advertise()
 
@@ -953,7 +986,19 @@ class Trees:
 
     def advertise(self) -> None:
         self.peer.publish_ad("CapabilityAdvertisement", self.describe())
-        self.advertised_at = time.monotonic()
+        self.advertised_at = self.monotonic()
+
+    def monotonic(self) -> float:
+        """Seconds on the peer's time source's monotonic clock, which every period of the exchange is judged on, so a
+        test on ``VirtualTime`` drives the fetches' timeouts as the content swarm loop's deadlines (AS-110)."""
+        return getattr(self.peer, "time", SYSTEM).monotonic()
+
+    def _changed(self) -> None:
+        for listener in list(self.listeners):
+            try:
+                listener()
+            except Exception:  # noqa: BLE001 - a listener's fault never stops a fetch
+                pass
 
     def _ad_parameters(self, peer_id: str) -> dict | None:
         if self.explicit_ads is not None:
@@ -1036,6 +1081,7 @@ class Trees:
             f = TreeFetch(self, root, list(haves), list(prefer), timeout if timeout is not None else self.load_timeout)
             self.fetches.append(f)
         f.start()
+        self._changed()  # a new fetch brings its deadlines
         return f
 
     def fetch_nodes(self, cid_list: list[str], prefer=(), timeout: float | None = None) -> TreeFetch:
@@ -1047,6 +1093,7 @@ class Trees:
                           bare=list(cid_list))
             self.fetches.append(f)
         f.start()
+        self._changed()
         return f
 
     def load(self, cid: str, prefer=(), timeout: float | None = None) -> bytes:
@@ -1075,6 +1122,7 @@ class Trees:
                 self._by_req.pop(req, None)
         if f.bare is None and f.complete:
             self.hold(f.root)
+        self._changed()  # a finished fetch is settled by the refs that wait for it, with no poll
 
     def active_fetches(self) -> list[TreeFetch]:
         return list(self.fetches)
@@ -1085,6 +1133,7 @@ class Trees:
         """Pins a root and publishes a tree-root Holding (``have`` null, ``complete``, ``count``)."""
         count = self.store.pin(root)
         self._refresh_holding(root, force=True)
+        self._changed()  # the holding's renewal is a deadline now
         return count
 
     def release(self, root: str) -> int:
@@ -1095,21 +1144,21 @@ class Trees:
 
     def _refresh_holding(self, root: str, force: bool) -> None:
         state = self.holder_state.setdefault(root, {"count": -1, "written_at": 0.0, "walked_at": 0.0, "entry_id": None})
-        now = time.monotonic()
-        if force or now - state["walked_at"] >= 10.0 or state["entry_id"] is None:
+        now = self.monotonic()
+        if force or now - state["walked_at"] >= HOLDING_WALK_S or state["entry_id"] is None:
             count = self.store.held_under(root)
             complete = self.store.complete(root)
             state["walked_at"] = now
         else:
             count, complete = state["count"], state.get("complete", False)
-        due = force or state["entry_id"] is None or (count != state["count"] and now - state["written_at"] >= 10)
+        due = force or state["entry_id"] is None or (count != state["count"] and now - state["written_at"] >= HOLDING_WALK_S)
         if due:
             via = [self.peer.seed_peer] if self.peer.relay_for(self.self_id) is not None else None
             h = {"v": swarm.VERSION, "root": root, "holder": self.self_id, "complete": bool(complete), "have": None,
                  "count": int(count), "via": via, "cost": None}
             state["entry_id"] = self.content._write(swarm.HOLDING_TYPE, h, self.HOLDING_LEASE, swarm.holding_tags(h))
             state.update(count=count, complete=complete, written_at=now)
-        elif now - state["written_at"] >= 50 and state["entry_id"]:
+        elif now - state["written_at"] >= HOLDING_RENEW_S and state["entry_id"]:
             try:
                 self.peer.renew_entry(self.content.space.name, state["entry_id"], 120_000, None)
                 state["written_at"] = now
@@ -1126,8 +1175,40 @@ class Trees:
         for root in list(self.holder_state):
             if root in self.store.pinned():
                 self._refresh_holding(root, force=False)
-        if self.advertised_at and time.monotonic() - self.advertised_at >= 300:
+        if self.advertised_at and self.monotonic() - self.advertised_at >= READVERTISE_S:
             self.advertise()
+
+    def next_due(self) -> float | None:
+        """When ``tick`` next has work, on ``monotonic()``, or None when nothing waits on time (AS-110). The content
+        swarm's loop runs the tick when this comes (``Content.next_due``), and no other loop does: each running fetch's deadlines
+        (``TreeFetch.next_due``), each reconciliation round's timeout, each held root's holding (written at once when it
+        has none, walked again while the root still fills, renewed after HOLDING_RENEW_S), and the next advertisement.
+        A frame drives a fetch or a session when it arrives, so nothing here waits for one."""
+        due = None
+
+        def earliest(at):
+            nonlocal due
+            if at is not None and (due is None or at < due):
+                due = at
+
+        for f in list(self.fetches):
+            earliest(f.next_due())
+        for session in list(self.sessions.values()):
+            if not session.done:
+                earliest(session.sent_at + sync.ROUND_TIMEOUT_S + _AFTER_S)
+        pinned = self.store.pinned()
+        for root, state in list(self.holder_state.items()):
+            if root not in pinned:
+                continue
+            if state.get("entry_id") is None:
+                earliest(self.monotonic())
+                continue
+            earliest(state["written_at"] + HOLDING_RENEW_S)
+            if not state.get("complete", False):
+                earliest(max(state["walked_at"], state["written_at"]) + HOLDING_WALK_S)
+        if self.advertised_at:
+            earliest(self.advertised_at + READVERTISE_S)
+        return due
 
     # ---- frames
 
@@ -1370,7 +1451,7 @@ class Trees:
         req = self.next_req()
         session = sync.SketchSession(holder, req, self.reconcile_set(),
                                      lambda sketch: self.send(holder, tree_want(req, "", [], sync.MAX_SKETCH_BYTES, sketch)),
-                                     expected)
+                                     expected, clock=self.monotonic)
         self.sessions[req] = session
         session.start()
         if session.done:

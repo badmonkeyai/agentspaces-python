@@ -37,6 +37,8 @@ from . import beacon, cbor, digests, horizon, records, social, tls, wire
 from .identity import (Identity, derive_id, instant_iso, verify_agent_certificate_covering,
                        verify_signed_group_ad)
 from . import revocation as revocations
+from .catchup import (CATCHING_ALL, CatchUp, CaughtUpSettings, HINT_CATCHING, HINT_FALLBACK, HINT_KEEPER,
+                      HINT_STANDING, PULLED, catching_value, fallback_value, standing_of)
 from .warrants import Serving, WITHHELD_KINDS
 from .seed import Seed, parse_seed
 from .timesource import SYSTEM, TimeSource, wait_until
@@ -149,6 +151,9 @@ REOFFER_MAX = 6
 #: stayed out of that view for good; and other dial-only members, which read cards, held its card only
 #: until the card's TTL (the mixed idle run of 2026-11-23). The seed floods the rumor.
 SELF_AD_REFRESH_S = 60.0
+#: The shortest time between two changes of the ``space.catching`` hint (step 2 of the caught-up state):
+#: every change introduces this peer again, so a batch of spaces turning makes one change.
+STANDING_INTERVAL_MS = 1_000
 #: A member card held that ends sooner than this is left out of the view digest this peer sends its
 #: seed, so the seed sends the member's current card (SPEC §5.2, the ``view`` stream): a member that
 #: refreshes its card only to the members it holds a link to (a Java member's direct refresh never
@@ -177,6 +182,13 @@ LINK_ANSWER_S = 2.0
 VIEW_REPROBE_S = 1.5 * (LINK_ANSWER_S + 5.5)
 REOFFER_BACKOFF_MS = 1_000
 REOFFER_LINES_CAP = 1024
+#: The winner's side of the second rule (SPEC v0.1.36 §7.4, "Pairing the evidence"; Java's
+#: ``ReplicatedSpace.DISPLACED_PER_ENTRY``): at most this many claims this peer's held claim displaced, and
+#: at most this many completions dropped for want of their claim, are kept per entry, the oldest going first.
+DISPLACED_PER_ENTRY = 4
+#: The winner's targeted rounds toward the holders its claim displaced (SPEC v0.1.37 §9.4; Java's
+#: ``DISPLACED_PULL_MAX``): at once, then 1, 2, 4, 8 and 16 s after the one before, at most this many.
+DISPLACED_PULL_MAX = 6
 #: The answers to relayed DIGESTs (owner decision 1 of 2026-11-23): a dial-only peer answers a
 #: DIGEST another member sent through the seed only for the spaces where it holds a displaced claim
 #: or completion, and only with those entries, from a token bucket per asker of this many answers at
@@ -279,6 +291,12 @@ def _remember(memory: dict, key: tuple) -> bool:
     return new
 
 
+def _cap_lines(lines: dict) -> None:
+    """Keeps a settle memory of the second rule at REOFFER_LINES_CAP lines, the oldest going first."""
+    while len(lines) > REOFFER_LINES_CAP:
+        del lines[next(iter(lines))]
+
+
 class BootstrapTimeout(TimeoutError):
     """``Peer.bootstrap`` spent its ``join_timeout``: the message and the attributes say
     how many times the document was fetched, how many seeds were dialed and how many
@@ -299,7 +317,8 @@ class Peer:
                  appcard_level: int = APPCARD_LEVEL, ad_cache_max_entries: int = AD_CACHE_MAX_ENTRIES,
                  ad_cache_max_bytes: int = AD_CACHE_MAX_BYTES,
                  spill_max_fetch_bytes: int = wire.CARD_SPILL_MAX_FETCH_BYTES, horizon_hint: bool = True,
-                 time_source: TimeSource | None = None, anti_entropy_period_s: float | None = None):
+                 time_source: TimeSource | None = None, anti_entropy_period_s: float | None = None,
+                 caught_up_standing: bool = True):
         if not 1 <= appcard_level <= APPCARD_LEVEL:
             raise ValueError(f"this client reads AppCard levels 1 to {APPCARD_LEVEL}: {appcard_level}")
         if ad_cache_max_entries <= 0 or ad_cache_max_bytes <= 0 or spill_max_fetch_bytes <= 0:
@@ -610,6 +629,21 @@ class Peer:
         self._fold_condition = threading.Condition()
         self._fold_count = 0
         self._last_pull: dict[str, float] = {}  # space name -> monotonic seconds of the last pull
+        #: The caught-up rule's bounds for spaces opened here (SPEC §7.3), and each space's state by name.
+        self.caught_up = CaughtUpSettings()
+        self._catch_ups: dict[str, CatchUp] = {}
+        # The catch-up standing hints (SPEC §7.3, *Standing*; srad/replica-caught-up.md §3.5, step 2): on by
+        # default, ``space.standing=1`` and ``space.catching`` naming the spaces opened here still catching up.
+        # ``caught_up_standing=False`` advertises neither (Java's ``agentspaces.space.caught-up.standing``).
+        # The value the self-advertisement carries ("*" until first judged), when it last changed on the
+        # catch-up clock, how many times it changed, and when a held change may go.
+        self.caught_up_standing = caught_up_standing
+        self._advertised_catching: str | None = CATCHING_ALL
+        # the ``space.fallback`` value beside it: the listed spaces caught up only by the fallback (§22.1)
+        self._advertised_fallback: str | None = None
+        self._standing_changed_ms: int | None = None
+        self.standing_changes = 0
+        self._standing_due_ms: int | None = None
         # The self-advertisement's last issue (SPEC v0.1.36, §10.16 of the core's record): the
         # gossip item millisecond, the issue instant, and what the advertisement said, so a changed
         # advertisement is never issued under the item id or the instant of the one before it.
@@ -653,6 +687,27 @@ class Peer:
         self._displaced_held: dict[str, dict] = {}
         self._reoffer_lock = threading.Lock()
         self.displaced_reoffers = 0
+        # The winner's side of the second rule (SPEC v0.1.36 §7.4; Java's ``noteOutbidCompletion``), each map
+        # bounded at REOFFER_LINES_CAP, the oldest first, and under ``_reoffer_lock``: the held epoch per entry
+        # whose displaced holder's authentic completion this peer's take acknowledges instead of doing the work
+        # (``outbidCompletions``); the verified claims this peer's held claim displaced and the completions dropped
+        # while it held the entry, DISPLACED_PER_ENTRY of each per entry, paired from any frames; the targeted
+        # rounds toward the displaced holders (entry id -> {"holders", "rounds", "next" (monotonic s), "space"});
+        # and the highest epoch the ordered log decided per entry, where the log alone names the holder.
+        self._outbid_completions: dict[str, int] = {}
+        self._displaced_claims: dict[str, list] = {}
+        self._unproven_completions: dict[str, list] = {}
+        self._displaced_pulls: dict[str, dict] = {}
+        self._log_decided: dict[str, int] = {}
+        self._space_names: dict[str, str] = {}  # space id -> name, for the spaces this peer took or pulled
+        #: Entries this peer completed with its own work whose displaced rival's authentic completion arrived
+        #: afterwards (rule three's count, once per entry; Java's ``duplicateCompletions``).
+        self.duplicate_completions = 0
+        #: Completions made here under this peer's claim to acknowledge a displaced holder's (rule two), each
+        #: with no result (Java's ``outbidAcknowledged``).
+        self.displaced_acknowledged = 0
+        #: Targeted anti-entropy rounds opened toward holders this peer's claim displaced (§9.4, v0.1.37).
+        self.displaced_pull_rounds = 0
         # The warrants of a warranted group (SPEC §7.5a, srad/authorization.md AZ-G-07): None in a legacy group,
         # which this peer judges and advertises exactly as before; set by enable_warrants.
         self.warrants = None
@@ -704,11 +759,13 @@ class Peer:
             self.seed_peer = attested
             self.resource_hints["relay.via"] = attested
             self._via_seed = seed
+            self._catch_up_view_moved()
             return
         if getattr(self, "_via_seed", None) is not None and self._via_seed != seed:
             self.seed_peer = None
             self.resource_hints.pop("relay.via", None)
             self._via_seed = None
+        self._catch_up_view_moved()
 
     def connect_any(self, seeds, *, dial_timeout: float = 10.0) -> tuple:
         """Dials the seeds, (host, port) pairs, in list order 250 ms apart, and links to
@@ -1165,11 +1222,16 @@ class Peer:
                 self._socket.close()
             finally:
                 self._socket = None
+        self._catch_up_view_moved()
         sweeper = self._sweeper
         if sweeper is not None:
             sweeper.wake()  # it sees the peer closed and ends
         with self._ae_cond:
             self._ae_cond.notify_all()  # the anti-entropy rounds see the peer closed and end
+        for owner in (getattr(self, "pdt", None), getattr(self, "content", None)):
+            wake = getattr(owner, "wake", None)
+            if wake is not None:
+                wake()  # the PDT facade's and the content swarm's loops see the peer closed and end
         self._wake_fold_waiters()
 
     @property
@@ -1243,7 +1305,8 @@ class Peer:
         * A frame still in its handler after WEDGED_FRAME_S is named once, with its kind: every PING
           behind it waits as long, and a prober suspects this peer. No second reader takes the
           socket, since per-link order must hold (WD-8); a handler hands long work to a thread.
-        * The sweep's thread is started again if it died.
+        * The sweep's thread is started again if it died, and so are the anti-entropy rounds' thread and the
+          PDT facade's and the content swarm's loops (``Pdt.ensure_loop``, ``Content.ensure_loop``).
         * A step of the wall clock past the monotonic clock is judged (``_judge_wall_step``).
         * A check ``late_s`` past its period, more than LATE_WAKE_S, that no wall step accounts for, is
           a wake (``_late_wake``): the process was frozen (owner decision 3 of 2026-11-23)."""
@@ -1268,6 +1331,10 @@ class Peer:
             sweeper.ensure_alive()
         if self._ae_last is not None:
             self._ensure_anti_entropy_thread()  # the rounds' thread, started again if it died
+        for owner in (getattr(self, "pdt", None), getattr(self, "content", None)):
+            ensure = getattr(owner, "ensure_loop", None)
+            if ensure is not None:
+                ensure()  # the PDT facade's and the content swarm's loops, started again if they died (AS-110)
         resumed = self._judge_wall_step()
         if late_s > LATE_WAKE_S and not resumed:
             self._late_wake(late_s)
@@ -1521,7 +1588,7 @@ class Peer:
         the ``relay.via`` hint learned a millisecond after the first introduction was lost)."""
         with self._intro_lock:
             now_ms = self._now_ms()
-            hints = {**self.wire_hints, **self.resource_hints}
+            hints = {**self.wire_hints, **self._standing_hints(), **self.resource_hints}
             content = tuple(sorted(hints.items()))
             issued_ms = now_ms - now_ms % 1000
             if issued_ms <= self._self_ad_issued_ms:
@@ -1952,6 +2019,154 @@ class Peer:
             self.pull_continuations += 1
             self._send("DIGEST", wire.digest_body({stream: text}, budget=pull["budget"]))
 
+    # ------------------------------------------------------------- the caught-up state (SPEC §7.3)
+
+    def replica_catch_up(self, space: str, settings: CaughtUpSettings | None = None) -> CatchUp:
+        """The caught-up state of a space on this peer, opened at the first call (``Space`` opens it): catching
+        up, with this peer's seed in view while the link is up (srad/replica-caught-up.md §5). ``settings``
+        applies only to the call that opens it; the peer's ``caught_up`` otherwise."""
+        catch_up = self._catch_ups.get(space)
+        if catch_up is None:
+            catch_up = CatchUp(space, settings or self.caught_up, self._catch_up_clock_ms, self._now_ms,
+                               self._catch_up_view, self.time, entries=lambda: self._space_entries(space),
+                               wake=self._catch_up_wake,
+                               standing=lambda member: standing_of(self._catch_up_standing(member), space),
+                               refresh=lambda: self._catch_up_refresh(space))
+            catch_up = self._catch_ups.setdefault(space, catch_up)
+            self._catch_up_wake()  # the catch-up pace and the deadlines start now
+        return catch_up
+
+    def catching_up(self) -> bool:
+        """Whether a space opened here still catches up: the anti-entropy rounds then keep the base period."""
+        return any(c.catching() for c in list(self._catch_ups.values()))
+
+    def run_catch_ups(self) -> float | None:
+        """Judges every space's view and deadlines now; returns the seconds until the next deadline, or None.
+        The sweep calls it; a test calls it after moving a virtual clock."""
+        due = None
+        for catch_up in list(self._catch_ups.values()):
+            at = catch_up.run()
+            if at is not None and (due is None or at < due):
+                due = at
+        if due is None:
+            return None
+        return max(0.0, (due - self._catch_up_clock_ms()) / 1000)
+
+    def _catch_up_clock_ms(self) -> int:
+        return int(round(self.time.monotonic() * 1000))
+
+    def _catch_up_view(self) -> dict:
+        """The rule's view: this dial-only peer's seed, while a link to it is up, with its keeper hint."""
+        seed = self.seed_peer
+        if seed is None or self._socket is None or self._closed:
+            return {}
+        ad = self.members.get(seed) or {}
+        return {seed: (ad.get("resourceHints") or {}).get(HINT_KEEPER) == "1"}
+
+    def _catch_up_standing(self, member) -> dict | None:
+        """A member's standing for the space, from its newest admitted card (step 2): read through
+        ``catchup.standing_of`` by each space's ``CatchUp``."""
+        return (self.members.get(member) or {}).get("resourceHints") or None
+
+    def _standing_hints(self) -> dict:
+        """The two standing hints this peer's self-advertisement carries (step 2), none when they are off."""
+        if not self.caught_up_standing:
+            return {}
+        hints = {HINT_STANDING: "1"}
+        if self._advertised_catching is not None:
+            hints[HINT_CATCHING] = self._advertised_catching
+        if self._advertised_fallback is not None:
+            hints[HINT_FALLBACK] = self._advertised_fallback
+        return hints
+
+    def update_standing(self) -> int | None:
+        """Judges the ``space.catching`` hint again (step 2), at most once per ``STANDING_INTERVAL_MS``: the
+        first change after a quiet second goes at once, and later ones wait for the second's end, so a batch
+        of turns makes one change. A change introduces this peer again while the link is up. The sweep calls
+        it after the catch-ups ran. Returns when a held change may go, on the catch-up clock, or None."""
+        self._standing_due_ms = None
+        if not self.caught_up_standing:
+            return None
+        catch_ups = list(self._catch_ups.values())
+        judged = {c.space for c in catch_ups}
+        # a space pulled here with no caught-up state of its own is not judged: it counts as catching up, so the
+        # hint only ever overstates
+        unjudged = set(self._pulled_spaces) - judged
+        # a space caught up only by the fallback stays listed, and is named in space.fallback (§22.1)
+        fell_back = {c.space for c in catch_ups if c.caught_up_by_fallback()}
+        value = catching_value(judged | unjudged,
+                               {c.space for c in catch_ups if c.catching()} | fell_back | unjudged)
+        fallback = fallback_value(judged | unjudged, fell_back)
+        if value == self._advertised_catching and fallback == self._advertised_fallback:
+            return None
+        now = self._catch_up_clock_ms()
+        last = self._standing_changed_ms
+        if last is not None and now - last < STANDING_INTERVAL_MS:
+            self._standing_due_ms = last + STANDING_INTERVAL_MS
+            return self._standing_due_ms
+        self._advertised_catching = value
+        self._advertised_fallback = fallback
+        self._standing_changed_ms = now
+        self.standing_changes += 1
+        if self._socket is not None and not self._closed and self._running:
+            try:
+                self.introduce()
+            except OSError:
+                pass  # the link went: the next link's introduction carries the value
+        return None
+
+    def next_standing_ms(self) -> int | None:
+        """When a held ``space.catching`` change may go, on the catch-up clock, or None."""
+        return self._standing_due_ms
+
+    def _catch_up_view_moved(self) -> None:
+        """The link or the seed changed: each space's rule reads the view now, at the time it moved."""
+        if self._catch_ups:
+            self.run_catch_ups()
+            self._catch_up_wake()
+
+    def _catch_up_refresh(self, space: str) -> None:
+        """A space's fallback began with no turn (§22.1): only covers from its start on count, so the seed is
+        pulled again now rather than at the next round, and its answer brings a fresh cover (§23.8)."""
+        if self.seed_peer is None or self._socket is None or self._closed:
+            return
+        try:
+            self.pull_space(space)
+        except OSError:
+            pass  # the link went: the next link's pull brings the evidence
+
+    def _catch_up_wake(self) -> None:
+        sweeper = self._sweeper
+        if sweeper is not None:
+            sweeper.wake()  # a deadline may have moved
+        with self._ae_cond:
+            self._ae_cond.notify_all()  # a stretched round is judged again (the catch-up pace)
+
+    def _space_entries(self, space: str) -> int:
+        from .identity import space_id_local
+        space_id = space_id_local(f"{self.group}/{space}")
+        return sum(1 for dto in list(self.states.values()) if (dto.get("record") or {}).get("spaceId") == space_id)
+
+    def _catch_up_pull_evidence(self, sender, decoded: dict, undecodable: set) -> None:
+        """E3 (SPEC §7.3): a pull answer naming a space makes its sender a holder, and covers this replica when
+        it left nothing of that space out: a delta with no remainder or 0, or a remainder of 0 with no delta, the
+        answer to an equal budgeted pull (§22.2). An answer that leaves a space out says nothing.
+        A closed space the pair does not serve both ways (D29) is no evidence: its answer is not the whole set."""
+        deltas = decoded.get("deltas") or {}
+        remainder = decoded.get("remainder") or {}
+        for stream in dict.fromkeys([*deltas, *remainder]):
+            if not isinstance(stream, str) or not stream.startswith("space:") or stream in undecodable:
+                continue
+            catch_up = self._catch_ups.get(stream[len("space:"):])
+            if catch_up is None or not catch_up.catching():
+                continue
+            if self._gated(catch_up.space) and self.serving_to(catch_up.space, sender) != Serving.FULL:
+                continue
+            catch_up.held(sender)
+            if stream in deltas and int(remainder.get(stream) or 0) <= 0 \
+                    or stream not in deltas and remainder.get(stream) == 0:
+                catch_up.covered(sender, PULLED)
+
     def pull_space_paced(self, space: str, settle_seconds: float) -> bool:
         """Pulls a space unless it was pulled within ``settle_seconds`` (JS-V-02): a
         waiting take issues at most one DIGEST per settle window, and none while
@@ -1998,8 +2213,8 @@ class Peer:
         """The period the next round waits after the last: the base while anything moved since the last
         round, else the base doubled per quiet round in a row, at most ``ANTI_ENTROPY_STRETCH`` times."""
         base = self.anti_entropy_period_s
-        if self._ae_activity != self._ae_seen:
-            return base
+        if self._ae_activity != self._ae_seen or self.catching_up():
+            return base  # activity, or a space catching up (SPEC §7.3, the catch-up pace): no stretch
         return base * min(ANTI_ENTROPY_STRETCH, 1 << min(self._ae_quiet, 5))
 
     def next_anti_entropy_s(self) -> float | None:
@@ -2768,6 +2983,8 @@ class Peer:
         self.members[ad["issuer"]] = ad
         self._note_stay(ad["issuer"], ad, now)
         self._maintain_cards(view_changed=True)
+        if self._catch_ups and ad["issuer"] == self.seed_peer:
+            self._catch_up_view_moved()  # the seed's card moved: its keeper and standing hints are read now
         if self.warrants is not None:
             # AZ-J-01, J-09: the member's grants and the delegations its credentials prove
             self.warrants.on_hints(ad["issuer"], ad.get("resourceHints") or {})
@@ -2835,6 +3052,7 @@ class Peer:
                         sock.close()
                     except OSError:
                         pass
+                self._catch_up_view_moved()  # the seed left the view while the link is down
                 if not self._running or self._seed is None or not self._reconnect():
                     return
 
@@ -2917,6 +3135,7 @@ class Peer:
                 self.seed_peer = sender
                 self._via_seed = self._seed
                 self.resource_hints["relay.via"] = sender
+                self._catch_up_view_moved()
                 self.introduce()
                 if self.warrants is not None:
                     self._serving_moved()  # D29: a closed space served to the seed now gets its round
@@ -3005,6 +3224,7 @@ class Peer:
                     self._fold(delta["state"])
         elif kind == "PULL_RESP":
             self._collect_if_due()
+            undecodable = set()
             for stream, delta_bytes in (decoded["deltas"] or {}).items():
                 if stream in revocations.STREAMS and delta_bytes:
                     self.revocations.accept_delta(stream, delta_bytes, self._now_ms())
@@ -3031,12 +3251,15 @@ class Peer:
                     sync = wire.decode_sync_delta(delta_bytes)
                     if sync is None:
                         self.deltas_undecodable += 1  # HLC round four, 2026-11-08, decision D5
+                        undecodable.add(stream)
                         continue
                     # Claims before states, as above.
                     for entry_id, signed in (sync.get("claims") or {}).items():
                         self._fold_claim(entry_id, signed)
                     for dto in (sync.get("states") or []):
                         self._fold(dto)
+            if self._catch_ups:
+                self._catch_up_pull_evidence(sender, decoded, undecodable)
             if decoded.get("remainder") is not None:
                 self._continue_pulls(decoded["remainder"])
 
@@ -3088,6 +3311,9 @@ class Peer:
             if self.warrants is not None and self.warrants.has_waiting(entry_id):
                 self._judge_waiting_claims(entry_id, dto, record)
             if not self._verify_state(dto, record):
+                if dto.get("completed") and self._remember_unproven(entry_id, dto):
+                    # a displaced holder's completion whose claim this peer's held claim displaced (SPEC §7.4)
+                    self._judge_displaced(entry_id)
                 return  # unauthenticated record or forged mutable state: drop it
             if self._refused_for_revocation(dto, record):
                 # Authentic, but its actor is revoked here (SPEC §5.6): what is already held
@@ -3431,6 +3657,7 @@ class Peer:
                 self._pending_since.pop(entry_id, None)
                 self._completed_here.pop(entry_id, None)
                 self._displaced_own.pop(entry_id, None)
+                self._forget_settle_lines(entry_id)
                 self._writer_states.pop(entry_id, None)  # D29i
                 self._drop_acked.pop(entry_id, None)
                 ref = (dto.get("record") or {}).get("payloadRef")
@@ -3553,7 +3780,7 @@ class Peer:
             incoming.get("completed"))
         return merged
 
-    def _verify_state(self, dto: dict, record: dict) -> bool:
+    def _verify_state(self, dto: dict, record: dict, proof: dict | None = None) -> bool:
         """Authenticates a received state DTO: the record signature (the writer's
         identity) and the state signature (the transition itself). The party
         authorized for the transition is the take-claim holder for a completion
@@ -3574,7 +3801,9 @@ class Peer:
         if not isinstance(state_sig, (bytes, bytearray)):
             return False
         if dto.get("completed"):
-            signed = self.claims.get(record.get("entryId"))
+            # The claim the lattice keeps, or, for a displaced holder's completion judged under the second rule
+            # (SPEC §7.4, ``_note_outbid_completion``), the displaced claim it was made under.
+            signed = proof if proof is not None else self.claims.get(record.get("entryId"))
             if not signed:
                 return False  # no authenticated holder to attribute the completion to
             # The claim authenticating this completion must be bound to exactly
@@ -3886,8 +4115,14 @@ class Peer:
                                         wire.hlc_now(holder, now_ms), holder,
                                         price, now_ms + lease_millis)
                 signed = wire.signed_claim(claim, self.identity, agent)
-                self.claims[entry_id] = wire.merge_claims(
-                    self.claims.get(entry_id), signed)
+                self._space_names[space_id] = space
+                previous = self.claims.get(entry_id)
+                self.claims[entry_id] = wire.merge_claims(previous, signed)
+                if previous is not None:
+                    # A lapsed claim this one displaces is the second rule's evidence too (Java's mergeHeldClaim):
+                    # its holder may never have heard of the lapse, and complete under it later.
+                    merged = self.claims[entry_id]
+                    self._note_displaced(entry_id, merged, signed if merged is previous else previous)
                 self._observe_lease(space_id, lease_millis)  # this take's hold counts as a lease (SPEC §7.3)
                 self._push_space(space, wire.rumor_body(
                     f"space:{space}", f"c:{entry_id}:{claim['stamp']}", 6,
@@ -3905,11 +4140,26 @@ class Peer:
                 # The winner must be this take's own claim, told apart by its stamp: two takes by one
                 # holder on one peer publish claims of the same holder and epoch, and both would win
                 # (2026-12-06, the model server's two workers; srad/model-wire-clients.md).
-                if winner and winner.get("holder") == holder \
-                        and int(winner.get("epoch")) == epoch \
-                        and winner.get("stamp") == claim.get("stamp") \
-                        and int(winner.get("expiresAtMillis", 0)) > self._now_ms() \
-                        and present(self.states.get(entry_id) or {}):
+                won = bool(winner and winner.get("holder") == holder
+                           and int(winner.get("epoch")) == epoch
+                           and winner.get("stamp") == claim.get("stamp")
+                           and int(winner.get("expiresAtMillis", 0)) > self._now_ms()
+                           and present(self.states.get(entry_id) or {}))
+                with self._reoffer_lock:
+                    # The holder this claim displaced completed the entry during the window (SPEC §7.4, rule
+                    # two; Java's tryTakeOnce): the work is done, so this take acknowledges that completion
+                    # instead of doing it again, and comes back empty for this entry. The line stays for
+                    # complete_entry, which makes the acknowledgement.
+                    acknowledge = won and self._outbid_completions.get(entry_id) == epoch
+                    if won and not acknowledge:
+                        self._outbid_completions.pop(entry_id, None)  # a line of an epoch before this take's
+                if acknowledge:
+                    try:
+                        self.complete_entry(space, entry_id, agent=agent, holder=holder, epoch=epoch)
+                    except ValueError:
+                        pass  # the claim lapsed or a better one arrived meanwhile: whoever holds it completes it
+                    continue
+                if won:
                     return entry_id
             if not claimed:
                 # Nothing to claim: sleep until a fold (an entry, a lapsed claim's
@@ -3936,15 +4186,22 @@ class Peer:
         better claim cannot authenticate that completion, which anti-entropy now carries under the
         better claim alone. This peer offers its displaced claim again, at once and with backoff
         (``_offer_displaced``), so that holder pairs it with the completion and does not do the work
-        again. A renewal by the same holder displaces nobody."""
+        again. A renewal by the same holder displaces nobody.
+
+        The winning side: when the kept claim is one of this peer's, the displaced claim is kept as
+        evidence (``_displaced_claims``, DISPLACED_PER_ENTRY per entry), paired with any completion
+        dropped here for want of it (``_judge_displaced``), and its holder is asked by the targeted
+        rounds (``_run_displaced_pulls``)."""
         kept_claim, lost_claim = kept["claim"], lost["claim"]
         if kept is lost or kept_claim.get("holder") == lost_claim.get("holder"):
             return
         holder = str(lost_claim.get("holder"))
         mine = self.identity.peer_id + "/"
+        if str(kept_claim.get("holder")).startswith(mine):
+            self._note_displaced_by_mine(entry_id, lost)
+            return
         with self._reoffer_lock:
-            if holder.startswith(mine) and not str(kept_claim.get("holder")).startswith(mine) \
-                    and entry_id not in self._displaced_held:
+            if holder.startswith(mine) and entry_id not in self._displaced_held:
                 # The claim made here that this peer first lost on the entry, whether or not it completed
                 # under it (Java's ``displacedHere``): what a relayed DIGEST draws (owner decision 1).
                 self._displaced_held[entry_id] = lost
@@ -3958,6 +4215,291 @@ class Peer:
             while len(self._displaced_own) > REOFFER_LINES_CAP:
                 del self._displaced_own[next(iter(self._displaced_own))]
         self._offer_displaced()
+
+    # ------------------------------------------------- the second rule, the winner's side (SPEC §7.4)
+    # As Java's ReplicatedSpace (noteDisplaced, rememberUnproven, judgeDisplaced, noteOutbidCompletion,
+    # displacedPulls) and the TypeScript, Ruby and Rust clients: the lattice keeps one claim per entry, so a
+    # displaced holder's claim and its completion reach the winner in different frames, in either order. The
+    # winner keeps, per entry and bounded, the verified claims its own claim displaced and the completions it
+    # dropped for want of their claim, and judges each pair when its second half arrives, from any frame. No
+    # frame, field or vector changes.
+
+    def _note_displaced_by_mine(self, entry_id: str, lost: dict) -> None:
+        """A claim of this peer's kept the entry over ``lost`` (verified, or signed here): ``lost`` is kept as the
+        second rule's evidence, at most DISPLACED_PER_ENTRY per entry, the oldest going first; its holder, when it
+        is another peer's, is asked by the targeted rounds (SPEC v0.1.37 §9.4), the first at once and a holder
+        displaced after the rounds began at once too; and it is judged with each completion dropped here for want
+        of it."""
+        lost_claim = lost["claim"]
+        displaced_peer = str(lost_claim.get("holder")).split("/", 1)[0]
+        mono = self.time.monotonic()
+        round_due = False
+        with self._reoffer_lock:
+            lines = self._displaced_claims.setdefault(entry_id, [])
+            if not any(c.get("claim") == lost_claim for c in lines):
+                lines.append(lost)
+                del lines[:-DISPLACED_PER_ENTRY]
+            _cap_lines(self._displaced_claims)
+            if displaced_peer and displaced_peer != self.identity.peer_id:
+                pull = self._displaced_pulls.get(entry_id)
+                if pull is None:
+                    pull = {"holders": [], "rounds": 0, "next": mono, "space": lost_claim.get("spaceId")}
+                    self._displaced_pulls[entry_id] = pull
+                    _cap_lines(self._displaced_pulls)
+                if displaced_peer not in pull["holders"]:
+                    pull["holders"].append(displaced_peer)
+                    del pull["holders"][:-DISPLACED_PER_ENTRY]
+                    if pull["rounds"] > 0:
+                        pull["next"] = min(pull["next"], mono)  # a newly displaced holder is asked at once
+                round_due = entry_id in self._displaced_pulls and mono >= pull["next"]
+            paired = entry_id in self._unproven_completions
+        if paired:
+            self._judge_displaced(entry_id)  # the completion came first, in another frame
+        if round_due:
+            self._run_displaced_pulls()
+        sweeper = self._sweeper
+        if sweeper is not None:
+            sweeper.wake()  # the next round is a deadline of the sweep's
+
+    def _remember_unproven(self, entry_id: str, dto: dict) -> bool:
+        """Keeps a completion dropped here while a claim of this peer's holds the entry (Java's
+        ``rememberUnproven``): it failed to authenticate against that claim and may be a displaced holder's,
+        whose claim reaches this replica in another frame. At most DISPLACED_PER_ENTRY per entry, by signature.
+        Returns whether a displaced claim of the entry is known, so the pair is worth judging now."""
+        signature = dto.get("stateSig")
+        held = self._claim_of(entry_id)
+        if not isinstance(signature, (bytes, bytearray)) or held is None \
+                or not str(held.get("holder")).startswith(self.identity.peer_id + "/") \
+                or (dto.get("signer") is not None and dto.get("signer") == held.get("holder")):
+            return False  # not this peer's claim, or the held claim's own completion coming back
+        with self._reoffer_lock:
+            lines = self._unproven_completions.setdefault(entry_id, [])
+            if not any(d.get("stateSig") == signature for d in lines):
+                lines.append(dto)
+                del lines[:-DISPLACED_PER_ENTRY]
+            _cap_lines(self._unproven_completions)
+            return entry_id in self._displaced_claims
+
+    def _judge_displaced(self, entry_id: str) -> None:
+        """Judges each completion dropped here for an entry against each claim this peer's claim displaced for it
+        (Java's ``judgeDisplaced``): the pair authenticates a displaced holder's completion as the delta that first
+        carried both would have, whichever frames brought them."""
+        with self._reoffer_lock:
+            claims = list(self._displaced_claims.get(entry_id) or ())
+            states = list(self._unproven_completions.get(entry_id) or ())
+        for dto in states:
+            for signed in claims:
+                if dto.get("signer") is None or dto.get("signer") == signed["claim"].get("holder"):
+                    self._note_outbid_completion(entry_id, signed, dto)
+
+    def _note_outbid_completion(self, entry_id: str, proof: dict, received: dict) -> None:
+        """Judges a completion this replica dropped because a claim of this peer's displaces, in the lattice, the
+        claim ``proof`` it was made under (Java's ``noteOutbidCompletion``). The state itself stays dropped, as
+        SPEC §11a.4 has every replica do. While this replica holds the entry present, a live displaced holder's
+        authentic completion is noted (``_outbid_completions``), so this peer's take acknowledges it instead of
+        doing the work again; when this peer already completed the entry with its own work, both did the work, and
+        it is counted once as a duplicate (``duplicate_completions``).
+
+        The checks, in Java's order, after the claims: the displaced holder's revocation (SPEC §5.6); in a
+        warranted group, the warrants' judgement of a TAKE by that holder on the entry at the displaced claim's own
+        stamp (D65); the space; and the state's signatures under the displaced claim. A completion that fails one is
+        neither noted nor counted, and neither is one at an epoch the ordered log decided, where the log alone
+        names the holder."""
+        try:
+            self._judge_outbid_completion(entry_id, proof, received)
+        except (KeyError, TypeError, ValueError):
+            return  # a malformed claim or state is no evidence
+
+    def _judge_outbid_completion(self, entry_id: str, proof: dict, received: dict) -> None:
+        if not received.get("completed"):
+            return
+        displaced = proof["claim"]
+        if displaced.get("entryId") != entry_id:
+            return
+        mine = self.identity.peer_id + "/"
+        held_signed = self.claims.get(entry_id)
+        held = (held_signed or {}).get("claim")
+        state = self.states.get(entry_id)
+        if (held is None or state is None or not str(held.get("holder")).startswith(mine)
+                or held.get("holder") == displaced.get("holder")
+                # a lower epoch is displaced too: its holder never heard of the claim this replica saw lapse
+                or int(displaced["epoch"]) > int(held["epoch"])
+                or wire.merge_claims(held_signed, proof) is not held_signed):  # the held claim displaces it
+            return
+        held_epoch = int(held["epoch"])
+        now = self._now_ms()
+        with self._reoffer_lock:
+            decided = self._log_decided.get(entry_id)
+            if decided is not None and int(displaced["epoch"]) <= decided:
+                return
+            if present(state):
+                if int(held["expiresAtMillis"]) <= now or int(displaced["expiresAtMillis"]) <= now \
+                        or self._outbid_completions.get(entry_id) == held_epoch:
+                    return
+                duplicate = False
+            elif state.get("completed") and self._completed_epoch(entry_id) == held_epoch:
+                duplicate = True
+            else:
+                return
+        dto = received
+        if dto.get("record") is None:
+            if dto.get("issuerPublicKey") is None or dto.get("adds") is None or dto.get("removes") is None:
+                return
+            dto = {**received, "record": state.get("record")}  # PD-L-02: a recordless completion, over the held record
+        record = dto.get("record") or {}
+        certificate = proof.get("holderCertificate") or {}
+        if self.revocations.refuses(displaced.get("holder"), certificate.get("agentPublicKey"),
+                                    self._signing_ms(dto, None)):
+            return
+        if self.warrants is not None and not self.warrants.admits_displaced_completion(proof, record):
+            return  # SPEC §7.5a, D65: the holder may not take this entry, judged at its claim's own stamp
+        if record.get("spaceId") != (state.get("record") or {}).get("spaceId") \
+                or record.get("spaceId") != displaced.get("spaceId"):
+            return
+        if not self._verify_state(dto, record, proof):
+            return
+        counted = False
+        with self._reoffer_lock:
+            held = self._claim_of(entry_id)
+            if held is None or int(held["epoch"]) < int(displaced["epoch"]):
+                return
+            if duplicate:
+                if self._completed_epoch(entry_id) == int(held["epoch"]):
+                    del self._completed_here[entry_id]
+                    self.duplicate_completions += 1
+                    counted = True
+            elif present(self.states.get(entry_id) or {}):
+                self._outbid_completions[entry_id] = int(held["epoch"])
+                _cap_lines(self._outbid_completions)
+        if counted:
+            LOG.info("entry %s was completed twice: here, and by %s, whose claim lost the race but heard of the "
+                     "winner later than the settle window (SPEC 7.4); the shared state keeps one completion",
+                     entry_id, displaced.get("holder"))
+
+    def _completed_epoch(self, entry_id: str) -> int | None:
+        """The epoch one of this peer's agents completed the entry under with its own work, or None."""
+        done = self._completed_here.get(entry_id)
+        return None if done is None else done[2]
+
+    def knows_displaced_completion(self, entry_id: str) -> bool:
+        """Whether this peer's take of the entry is to acknowledge a displaced holder's authentic completion rather
+        than do the work again (SPEC §7.4, rule two): its take comes back empty, or its ``Taken.complete`` raises,
+        writing no result."""
+        held = self._claim_of(entry_id)
+        with self._reoffer_lock:
+            return held is not None and self._outbid_completions.get(entry_id) == int(held.get("epoch", -1))
+
+    def acknowledges_displaced(self, entry_id: str, holder: str | None = None, epoch: int | None = None) -> bool:
+        """Whether completing the take (``holder``, ``epoch``; the held claim's when None) now acknowledges a
+        displaced holder's completion: the line is noted for exactly the claim the lattice keeps."""
+        held = self._claim_of(entry_id)
+        if held is None or (holder is not None and held.get("holder") != holder):
+            return False
+        held_epoch = int(held.get("epoch", -1))
+        with self._reoffer_lock:
+            return (epoch is None or epoch == held_epoch) and self._outbid_completions.get(entry_id) == held_epoch
+
+    def note_log_decided(self, entry_id: str, epoch: int) -> None:
+        """Records that the ordered log decided the entry's claim at ``epoch`` (SPEC §7.4 ``ORDERED``; Java's
+        ``logDecidedEpochs``): there the log alone names the holder, so a displaced completion at that epoch or
+        below is no evidence for the second rule."""
+        with self._reoffer_lock:
+            self._log_decided[entry_id] = max(int(epoch), self._log_decided.get(entry_id, 0))
+            _cap_lines(self._log_decided)
+
+    def _forget_settle_lines(self, entry_id: str) -> None:
+        """Forgets the winner's settle lines of a collected entry."""
+        with self._reoffer_lock:
+            for lines in (self._outbid_completions, self._displaced_claims, self._unproven_completions,
+                          self._displaced_pulls, self._log_decided):
+                lines.pop(entry_id, None)
+
+    def _space_name(self, space_id) -> str | None:
+        """The name of a space this peer took from, pulled or attached, by its id; None for another."""
+        name = self._space_names.get(space_id)
+        if name is not None:
+            return name
+        from .identity import space_id_local
+        for candidate in self._followed_spaces():
+            if space_id_local(f"{self.group}/{candidate}") == space_id:
+                self._space_names[space_id] = candidate
+                return candidate
+        return None
+
+    # ------------------------------------------------- the winner's targeted rounds (SPEC v0.1.37 §9.4)
+
+    def next_displaced_pull_s(self) -> float | None:
+        """When the next targeted round is due, on the time source's monotonic clock, or None for none."""
+        with self._reoffer_lock:
+            if not self._displaced_pulls:
+                return None
+            return min(pull["next"] for pull in self._displaced_pulls.values())
+
+    def _run_displaced_pulls(self) -> float | None:
+        """Opens the targeted rounds that are due (Java's ``displacedPulls``, owner decision 4 of 2026-11-23): a
+        displaced holder's completion may have one source only, the holder itself, since a replica holding the
+        better claim drops it (SPEC §11a.4), and this peer pulls only through its seed. So while this peer's take
+        of the entry is open, it sends each displaced holder a round of its own: at once, then 1, 2, 4, 8 and 16 s
+        after the one before on the monotonic clock, at most DISPLACED_PULL_MAX. A line ends when this peer no
+        longer holds the claim or it lapsed, the entry is no longer present (completed here included), the
+        displaced completion is noted, or the rounds are spent. One round per holder names every space it is asked
+        for. The sweep runs it (``next_displaced_pull_s``). Returns the next round's deadline, or None."""
+        if not self._displaced_pulls:
+            return None
+        mine = self.identity.peer_id + "/"
+        wall = self._now_ms()
+        mono = self.time.monotonic()
+        asked: dict[str, set] = {}
+        due = None
+        with self._reoffer_lock:
+            for entry_id, pull in list(self._displaced_pulls.items()):
+                held = self._claim_of(entry_id)
+                state = self.states.get(entry_id)
+                try:
+                    open_ = (held is not None and str(held.get("holder")).startswith(mine)
+                             and state is not None and present(state)
+                             and int(held["expiresAtMillis"]) > wall
+                             and self._outbid_completions.get(entry_id) != int(held["epoch"]))
+                except (KeyError, TypeError, ValueError):
+                    open_ = False
+                if not open_ or pull["rounds"] >= DISPLACED_PULL_MAX:
+                    del self._displaced_pulls[entry_id]
+                    continue
+                if mono >= pull["next"]:
+                    space = self._space_name(pull["space"])
+                    if space is not None:
+                        for holder in pull["holders"]:
+                            asked.setdefault(holder, set()).add(space)
+                    pull["next"] = mono + (REOFFER_BACKOFF_MS << pull["rounds"]) / 1000
+                    pull["rounds"] += 1
+                due = pull["next"] if due is None else min(due, pull["next"])
+            self.displaced_pull_rounds += len(asked)
+        for holder, spaces in asked.items():
+            try:
+                self._targeted_round(holder, spaces)
+            except Exception:  # noqa: BLE001 - the next round is due on its backoff
+                LOG.debug("a targeted round toward displaced holder %s failed", holder[:16], exc_info=True)
+        return due
+
+    def _targeted_round(self, holder: str, spaces: set) -> None:
+        """One anti-entropy round with a displaced holder (Java's ``GossipBus.antiEntropyWith``): a text DIGEST
+        naming this replica's digest of each space, addressed to the holder, and through the seed in a
+        RELAY_FRAME when the holder is another member (``send_addressed``). It carries no budget, the form every
+        member answers, a dial-only Python, TypeScript or Ruby holder included (``_answer_displaced``). A closed
+        space of a warranted group is named only toward a member it is served to (D29): ``FULL`` with this
+        replica's digest, ``COLLECT`` with the acknowledgements of the member's own entries."""
+        digests_by_stream: dict[str, bytes] = {}
+        for space in sorted(spaces):
+            if self._gated(space):
+                serving = self.serving_to(space, holder)
+                if serving == Serving.COLLECT:
+                    digests_by_stream[f"space:{space}"] = self.acknowledgements_for(space, holder)
+                    continue
+                if serving != Serving.FULL:
+                    continue
+            digests_by_stream[f"space:{space}"] = self.space_digest(space)
+        if digests_by_stream:
+            self.send_addressed("DIGEST", wire.digest_body(digests_by_stream), holder)
 
     def _stale_offered(self, dto: dict) -> None:
         """A state that shows an entry present, received while this peer's completion of it waits
@@ -4048,7 +4590,7 @@ class Peer:
             raise ValueError(f"{entry_id} is not held here: the take lapsed, or a better claim displaced it")
 
     def complete_entry(self, space: str, entry_id: str, agent=None, holder: str | None = None,
-                       epoch: int | None = None) -> None:
+                       epoch: int | None = None) -> bool:
         """Completes a held entry: publishes its state with the monotone
         completed flag set, re-signed by the holder and carrying our winning
         claim, so honest replicas can authenticate the completion (SPEC §11a).
@@ -4058,7 +4600,14 @@ class Peer:
         holds completed or withdrawn is held by nobody, as Java's ``complete``
         refuses it (core cancel events, 2026-11-09), and so is one whose claim
         lapsed or lost to a better claim that arrived after the settle window
-        (``require_held``; ``holder`` and ``epoch`` name the take's own claim)."""
+        (``require_held``; ``holder`` and ``epoch`` name the take's own claim).
+
+        When the holder this claim displaced completed the entry first (SPEC §7.4, rule two;
+        ``knows_displaced_completion``), this completion acknowledges that one: it is the same
+        completion under this peer's claim, which every replica authenticates, made for no work
+        of its own. Returns True then (``Taken.complete`` raises before writing any result), and
+        False when this peer did the work, so a displaced completion that arrives later is the
+        duplicate ``duplicate_completions`` counts."""
         with self._state_lock:
             dto = dict(self.states[entry_id])
             if not present(dto):
@@ -4067,17 +4616,25 @@ class Peer:
             if self.warrants is not None:
                 taker = holder or (agent.agent_id if agent is not None else (self._claim_of(entry_id) or {}).get("holder"))
                 self.warrants.require_entry(str(taker), "TAKE", dto, "complete")
+            held_epoch = int((self._claim_of(entry_id) or {}).get("epoch", -1))
             dto["completed"] = True
             dto = wire.sign_state(dto, self.identity, agent, self._now_ms())
             self.states[entry_id] = dto
+        self._space_names[(dto.get("record") or {}).get("spaceId")] = space
+        with self._reoffer_lock:
+            acknowledged = self._outbid_completions.get(entry_id) == held_epoch
+            if acknowledged:
+                del self._outbid_completions[entry_id]
+                self.displaced_acknowledged += 1
         proof = self.claims.get(entry_id)
-        if proof is not None:
+        if proof is not None and not acknowledged:
             self._note_completed(space, entry_id, proof)
         self._push_space(space, wire.rumor_body(
             f"space:{space}", f"d:{entry_id}", 6,
             cbor.dumps({"state": dto,
                         "claimEntry": entry_id if proof else None,
                         "claim": proof})))
+        return acknowledged
 
 
     def renew_entry(self, space: str, entry_id: str, lease_millis: int = 600_000,

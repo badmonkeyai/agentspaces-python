@@ -1,0 +1,1 @@
+{"schemaVersion":2,"id":"progress-m-2","key":"main","inReplyTo":"m-2","agent":"workbench","state":"auth-required","steps":[{"label":"waiting for your sign-in to crm","kind":"tool","ref":"crm","at":"2026-11-10T09:00:03Z"}],"at":"2026-11-10T09:00:03Z","message":"The assistant is waiting for your sign-in.","code":"sign-in"}

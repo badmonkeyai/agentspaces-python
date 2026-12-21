@@ -1,0 +1,14 @@
+# A shape and its class, written by hand: prefixes, a base, both directive forms, lists of predicates and objects.
+@base <http://example.org/> .
+@prefix ex: <http://example.org/ns#> .
+PREFIX sh: <http://www.w3.org/ns/shacl#>
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+ex:Claim a <http://www.w3.org/2002/07/owl#Class> ;
+    <http://www.w3.org/2000/01/rdf-schema#label> "Claim"@en, "Schadensfall"@DE ;
+    ex:note """two
+lines""" .
+<shapes/ClaimShape> a sh:NodeShape ; sh:targetClass ex:Claim ;
+    sh:property <shapes/ClaimShape-id> .
+<shapes/ClaimShape-id> sh:path ex:id ; sh:minCount 1 ; sh:maxCount 1.0 ; ex:weight 2.5e0 ;
+    sh:datatype xsd:string ; ex:open true ; ex:code "CA\t" ; ex:rank "3"^^xsd:integer .

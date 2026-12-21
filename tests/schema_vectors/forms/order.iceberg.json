@@ -1,0 +1,17 @@
+{
+  "type" : "struct",
+  "schema-id" : 1,
+  "identifier-field-ids" : [ 1 ],
+  "fields" : [ {
+    "id" : 1, "name" : "id", "required" : true, "type" : "long"
+  }, {
+    "id" : 2, "name" : "placed", "required" : false, "type" : "date", "doc" : "day placed"
+  }, {
+    "id" : 3, "name" : "amount", "required" : true, "type" : "decimal(9, 2)"
+  }, {
+    "id" : 4, "name" : "tags", "required" : false,
+    "type" : { "type" : "list", "element-id" : 5, "element" : "string", "element-required" : false }
+  }, {
+    "id" : 6, "name" : "at", "required" : true, "type" : "timestamptz"
+  } ]
+}

@@ -95,6 +95,9 @@ MAX_HINT_BYTES = 2048
 PEER_PREFIX = "peer:"
 AGENT_PREFIX = "agent:"
 DELEGATION_PREFIX = "delegation:"
+#: A person subject (srad/person-subject.md; SPEC §7.5a draft, 2026-12-20): ``person:`` and the SHA-256, in
+#: lower-case hex, of the UTF-8 text ``issuer|sub``. Looked up only: a person never acts on the fabric.
+PERSON_PREFIX = "person:"
 #: The local name a peer-wide question is judged under: its peer and delegation subjects, never an agent's.
 PEER_ASKS = "*"
 
@@ -286,8 +289,33 @@ def is_delegation_subject(subject) -> bool:
             and _SHA256_HEX.fullmatch(subject[len(DELEGATION_PREFIX):]) is not None)
 
 
+def person_subject(issuer: str, sub: str) -> str:
+    """The subject that names a person by the pair a trusted door proved (Java's ``WarrantRules.personSubject``):
+    ``person:`` and the SHA-256 hex of the UTF-8 text ``issuer|sub``, so no name or email reaches ``warrants``."""
+    _require(isinstance(issuer, str) and issuer != "", "a person subject needs an issuer")
+    _require(isinstance(sub, str) and sub != "", "a person subject needs a sub")
+    return PERSON_PREFIX + hashlib.sha256(f"{issuer}|{sub}".encode("utf-8")).hexdigest()
+
+
+def is_person_subject(subject) -> bool:
+    """Whether the text is ``person:<64 lower-case hex>``: looked up only, custom roles only, never an acting
+    subject, a signer, an officer or a hint's grant."""
+    return (isinstance(subject, str) and subject.startswith(PERSON_PREFIX)
+            and _SHA256_HEX.fullmatch(subject[len(PERSON_PREFIX):]) is not None)
+
+
 def is_subject(subject) -> bool:
-    return is_peer_subject(subject) or is_agent_subject(subject) or is_delegation_subject(subject)
+    return (is_peer_subject(subject) or is_agent_subject(subject) or is_delegation_subject(subject)
+            or is_person_subject(subject))
+
+
+def person_role(role: str, book) -> bool:
+    """Whether a person grant's role counts under the counted book (Java's ``WarrantRules.personRole``): the book
+    defines it as a custom role that carries no permission. A built-in role never does."""
+    if book is None or is_built_in(role):
+        return False
+    custom = book.roles.get(role)
+    return custom is not None and not custom.grants
 
 
 def names_signer(subject: str, peer: str) -> bool:
@@ -808,7 +836,8 @@ class RoleGrant(_Signed):
                  not_before: str, not_after: str, issuer: str, issuer_key: bytes, sig: bytes | None = None):
         _require(isinstance(group, str) and group != "", "grant.group is a GroupID")
         _require(is_subject(subject),
-                 f"grant.subject is peer:<PeerID>, agent:<AgentID> or delegation:<sha-256 hex>: {subject}")
+                 "grant.subject is peer:<PeerID>, agent:<AgentID>, delegation:<sha-256 hex> or "
+                 f"person:<sha-256 hex>: {subject}")
         roles = list(roles)
         _require(len(roles) <= MAX_GRANT_ROLES, f"grant.roles names at most {MAX_GRANT_ROLES} roles: {len(roles)}")
         for r in roles:
@@ -819,6 +848,9 @@ class RoleGrant(_Signed):
             _require(i == 0 or r != roles[i - 1], f"grant.roles names a role twice: {r}")
         _require(OFFICER not in roles or not is_delegation_subject(subject),
                  "an officer is a peer: or agent: subject, never a delegation")
+        if is_person_subject(subject):
+            for r in roles:
+                _require(not is_built_in(r), f"a person: subject names custom roles only, never {r}")
         _long(book, "grant.book", 0)
         _long(version, "grant.version", 1)
         _require(wire.parse_hlc(issued_at) is not None, f"grant.issuedAt is an HLC stamp: {issued_at!r}")
@@ -950,6 +982,27 @@ def grant_refusal(grant: RoleGrant, signer: str) -> str | None:
     return None
 
 
+def counts_for(grant: RoleGrant, now_ms: int, act_ms: int | None = None) -> bool:
+    """Whether a counted grant counts for an act (srad/authorization.md D65; SPEC §7.5a, draft; Java's
+    ``WarrantRules.countsFor``): when it is live on the judge's clock, or when it names at least one role and was live
+    at the act's own time ``act_ms``, an instant strictly before ``now_ms``. A grant that names no role, a revocation,
+    counts for no act whenever stamped; an act with no stamp of its own (``act_ms`` None or 0) is judged as it
+    happens."""
+    if grant.live_at(now_ms):
+        return True
+    return act_ms is not None and 0 < act_ms < now_ms and not grant.revokes and grant.live_at(act_ms)
+
+
+def _stamp_physical(stamp) -> int:
+    """The physical milliseconds of an HLC stamp, an act's own time (D65), or 0 when it has none that parses."""
+    if stamp is None:
+        return 0
+    try:
+        return max(0, wire.hlc_physical(stamp))
+    except (TypeError, ValueError):
+        return 0
+
+
 _RANK = {FOUNDER: 3, OFFICER: 2, STEWARD: 1, NONE: 0}
 
 
@@ -1022,6 +1075,7 @@ def hint(grants) -> str:
     _require(0 < len(grants) <= MAX_HINT_GRANTS, f"the roles hint carries 1 to {MAX_HINT_GRANTS} grants: {len(grants)}")
     for g in grants:
         _require(g.sig is not None, "the roles hint carries signed grants only")
+        _require(not is_person_subject(g.subject), "the roles hint never carries a person: grant")
     data = cbor.dumps([g.to_map() for g in grants])
     _require(len(data) <= MAX_HINT_BYTES, f"the roles hint holds at most {MAX_HINT_BYTES} bytes: {len(data)}")
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
@@ -1047,6 +1101,7 @@ def read_hint(value) -> list:
     _require(0 < len(grants) <= MAX_HINT_GRANTS, f"the roles hint carries 1 to {MAX_HINT_GRANTS} grants: {len(grants)}")
     for g in grants:
         _require(g.sig is not None, "the roles hint carries signed grants only")
+        _require(not is_person_subject(g.subject), "the roles hint never carries a person: grant")
     return grants
 
 
@@ -1613,26 +1668,56 @@ class WarrantsIndex:
             out.add(MEMBER)
         return out
 
-    def _granted(self, agent: str, v: _View, now_ms: int) -> set:
+    def person_roles(self, subject: str, now_ms: int) -> set:
+        """The roles a person holds now (Java's ``WarrantsIndex.personRoles``; srad/person-subject.md decisions 1 to
+        4): of the counted grant of its ``person:`` subject, when it is live, each role the counted book defines as a
+        custom role carrying no permission. A lookup only: no agent, peer or delegation is judged under a person
+        subject (``subjects_of``). Empty with no live grant or no counted book; ValueError for another subject."""
+        if not is_person_subject(subject):
+            raise ValueError(f"not a person: subject: {subject}")
+        v = self._view_at(now_ms)
+        g = v.newest.get(subject)
+        if g is None or g.revokes or v.book is None or not g.live_at(now_ms):
+            return set()
+        return {role for role in g.roles if person_role(role, v.book)}
+
+    def held_until(self, subject: str) -> int | None:
+        """The latest notAfter, in milliseconds, of every grant this index holds for the subject, from any signer,
+        counted or not: how long a revocation of the subject is kept (task 3fd3cc49; Java's ``heldUntil``). None when
+        the index holds no grant for it."""
+        with self._lock:
+            by_signer = self._grants.get(subject)
+            if not by_signer:
+                return None
+            return max((g.not_after_ms for held in by_signer.values() for g in held), default=None)
+
+    def _granted(self, agent: str, v: _View, now_ms: int, act_ms: int = 0) -> set:
+        """The roles an agent holds for an act (D65): of each of its subjects' counted grants, one live on the judge's
+        clock, or one that names roles and was live at the act's own time ``act_ms`` (0 for an act judged as it
+        happens). A grant that names no role, a revocation, counts for no act."""
         roles = set()
         for subject in self.subjects_of(agent, now_ms, v):
             g = v.newest.get(subject)
-            if g is not None and g.live_at(now_ms):
+            if g is not None and counts_for(g, now_ms, act_ms or None):
                 roles.update(g.roles)
         return roles
 
     # ---------------------------------------------------------------- judging
 
-    def judge(self, agent: str, verb: str, space, kind, own: bool, tags: dict | None, now_ms: int) -> Decision:
+    def judge(self, agent: str, verb: str, space, kind, own: bool, tags: dict | None, now_ms: int,
+              act_ms: int = 0) -> Decision:
         """One act of one agent on one entry (AZ-E-01 to E-03, E-14): an officer may do anything; a reserved
         kind needs a permission naming it; an attested tag needs stamp; otherwise the posture gives a member
-        what §3.2 says and the agent's roles add their permissions."""
+        what §3.2 says and the agent's roles add their permissions. ``act_ms`` is the act's own time (D65: a
+        merged entry's write, renewal or completion, or a merged take claim), the physical part of its stamp, or 0
+        to judge the act as it happens: a grant that names roles and was live then counts for it even after it
+        ended; a revocation counts for no act."""
         tags = tags or {}
         v = self._view_at(now_ms)
         whose = OWN if own else ANY
         if self.is_officer(agent, now_ms, v):
             return Decision(True, None, "officer: every right", True)
-        granted = self._granted(agent, v, now_ms)
+        granted = self._granted(agent, v, now_ms, act_ms)
         member = not _observer_only(granted)
         book = v.book
         posture = posture_of(book, space)
@@ -1922,14 +2007,15 @@ class Admission:
         return False
 
     def admits_entry(self, agent: str, scope: str, space, kind, owner, tags: dict | None, value_of: Callable,
-                     now_ms: int) -> tuple:
-        """``(admitted, strikes, explain)`` for one entry; ``value_of()`` decodes a ``warrants`` record."""
+                     now_ms: int, act_ms: int = 0) -> tuple:
+        """``(admitted, strikes, explain)`` for one entry; ``value_of()`` decodes a ``warrants`` record. ``act_ms``
+        is the act's own time (D65; Java's ``EntryFacts.actMillis``), or 0 for an act judged as it happens."""
         verb = TAKE if scope == "TAKE" else WRITE
         index = self.index
         if space == SPACE:
             return self._admits_warrants(agent, scope, verb, kind, value_of, now_ms)
         own = scope == "WRITE" or (owner is not None and owner == agent)
-        decision = index.judge(agent, verb, space, kind, own, tags or {}, now_ms)
+        decision = index.judge(agent, verb, space, kind, own, tags or {}, now_ms, act_ms)
         if not decision.permitted:
             index.refusals.refused(agent, str(space), verb, decision.reason, decision.explain, now_ms)
             return False, False, decision.explain
@@ -2136,7 +2222,8 @@ class Warrants:
         self.peer = peer
         mine = []
         for g in grants or ():
-            if g.verifies() and g not in mine:
+            # a person: grant never rides the roles hint (srad/person-subject.md decision 3)
+            if g.verifies() and g not in mine and not is_person_subject(g.subject):
                 mine.append(g)
         mine.sort(key=RoleGrant.newest_key, reverse=True)
         self.sourced = mine
@@ -2331,6 +2418,8 @@ class Warrants:
         peer = self.peer
         entry_id = record.get("entryId")
         actor, scope, judged = record.get("issuer"), "WRITE", record
+        # D65: the act's own time, a new entry's write stamp; a completion's and a renewal's below
+        act_ms = _stamp_physical(record.get("issued"))
         local = peer.states.get(entry_id)
         if local is not None:
             if dto.get("completed") and not local.get("completed"):
@@ -2338,8 +2427,12 @@ class Warrants:
                 if claim is None:
                     return False
                 actor, scope, judged = claim.get("holder"), "TAKE", local.get("record") or record
+                act_ms = _stamp_physical(claim.get("stamp"))
             elif dto.get("completed") or _stamp_le(dto.get("leaseStamp"), local.get("leaseStamp")):
                 return True
+            else:
+                # a renewal: the issuer must still be admitted to write, at the renewal's lease stamp
+                act_ms = _stamp_physical(dto.get("leaseStamp"))
         if index is None:
             self._keep(("e", entry_id, id(dto)), ("state", dto))
             return False
@@ -2347,7 +2440,7 @@ class Warrants:
         value_dto = dto if judged is record else local
         admitted, _strikes, _explain = self.admission.admits_entry(
             str(actor), scope, space, judged.get("type"), judged.get("issuer"), judged.get("tags") or {},
-            lambda: self._record_value(value_dto), peer._now_ms())
+            lambda: self._record_value(value_dto), peer._now_ms(), act_ms)
         if not admitted:
             self._keep(("e", entry_id, wire_state_key(dto)), ("state", dto))
         return admitted
@@ -2405,9 +2498,26 @@ class Warrants:
         space = self.name_of(record.get("spaceId") if record else claim.get("spaceId"))
         admitted, _s, _e = self.admission.admits_entry(
             str(claim.get("holder")), "TAKE", space, record.get("type"), record.get("issuer"),
-            record.get("tags") or {}, lambda: self._record_value(held) if held else None, self.peer._now_ms())
+            record.get("tags") or {}, lambda: self._record_value(held) if held else None, self.peer._now_ms(),
+            _stamp_physical(claim.get("stamp")))  # D65: the claim's own time
         if not admitted:
             self._keep(("c", entry_id, hashlib.sha256(cbor.dumps(claim)).hexdigest()), ("claim", entry_id, signed))
+        return admitted
+
+    def admits_displaced_completion(self, signed: dict, record: dict) -> bool:
+        """Whether a displaced holder's completion is evidence for the second rule of SPEC §7.4 under §7.5a (Java's
+        ``ReplicatedSpace.noteOutbidCompletion``): the holder of the displaced claim ``signed`` admitted to TAKE the
+        entry ``record`` names, as held here, at the displaced claim's own stamp (D65). A refusal is counted by the
+        judge and kept nowhere: the completion stays dropped either way, and a later offer is judged again."""
+        index = self.index
+        if index is None or not record:
+            return False
+        claim = signed.get("claim") or {}
+        held = self.peer.states.get(record.get("entryId"))
+        admitted, _s, _e = self.admission.admits_entry(
+            str(claim.get("holder")), "TAKE", self.name_of(record.get("spaceId")), record.get("type"),
+            record.get("issuer"), record.get("tags") or {}, lambda: self._record_value(held) if held else None,
+            self.peer._now_ms(), _stamp_physical(claim.get("stamp")))
         return admitted
 
     def note_acknowledged(self, space_id, line: str) -> None:
@@ -2681,14 +2791,75 @@ class Warrants:
 
     def grant(self, subject: str, roles, lifetime_ms: int = DEFAULT_GRANT_LIFETIME_MILLIS,
               agent_name: str = "python") -> RoleGrant:
-        """Signs a grant and writes it into ``warrants`` under a lease that ends at its notAfter."""
+        """Signs a grant and writes it into ``warrants`` under a lease that ends at its notAfter. A ``person:``
+        subject takes custom roles without permissions only (srad/person-subject.md decision 3); no roles revokes,
+        and the revocation is kept until the grants it revokes would have expired (``revoke``)."""
+        roles = list(roles)
+        if is_person_subject(subject):
+            self._refuse_permission_bearing(subject, roles)
+        if not roles:
+            return self._revoke(subject, lifetime_ms, agent_name)
         g = self.sign_grant(subject, roles, lifetime_ms)
         self.peer.write_entry(SPACE, GRANT_TYPE, g.to_map(), agent_name=agent_name,
                               lease_millis=max(1, g.not_after_ms - self.peer._now_ms()))
         return g
 
     def revoke(self, subject: str, agent_name: str = "python") -> RoleGrant:
+        """Revokes a subject's roles for cause: a grant that names no role, which counts for no act (D65), for the
+        default 7 days or until the latest grant held for the subject would have expired, whichever is later."""
         return self.grant(subject, (), DEFAULT_GRANT_LIFETIME_MILLIS, agent_name)
+
+    def _revoke(self, subject: str, lifetime_ms: int, agent_name: str) -> RoleGrant:
+        """Task 3fd3cc49 (SPEC §7.5a draft, *Revocations*; Java's ``GroupWarrants.revoke``): the revocation's notAfter
+        reaches the latest notAfter this replica holds for the subject, within the record's 30-day bound, and its
+        entry's lease reaches that instant even past the bound, so a replica that joins later never finds the revoked
+        grant alone."""
+        index = self.index
+        if index is None:
+            raise ValueError("the founder of this warranted group is not known yet")
+        now = self.peer._now_ms()
+        held = index.held_until(subject)
+        revoked = now if held is None else held
+        life = int(lifetime_ms)
+        if revoked - now > life:
+            life = min(revoked - now, MAX_GRANT_LIFETIME_MILLIS)
+        g = self.sign_grant(subject, (), life)
+        kept = max(g.not_after_ms, revoked) - now
+        self.peer.write_entry(SPACE, GRANT_TYPE, g.to_map(), agent_name=agent_name, lease_millis=max(1, kept))
+        return g
+
+    def _refuse_permission_bearing(self, subject: str, roles) -> None:
+        """A ``person:`` grant names custom roles without permissions only (Java's ``refusePermissionBearing``): the
+        signer refuses a role the counted book gives permissions. A built-in role is refused by the record itself."""
+        index = self.index
+        book = None if index is None else index.book(self.peer._now_ms())
+        for role in roles:
+            custom = None if book is None else book.roles.get(role)
+            if custom is not None and custom.grants:
+                raise ValueError(f"a person: grant names custom roles without permissions only; {role} carries "
+                                 f"{len(custom.grants)} permission(s) in book v{book.version} ({subject})")
+
+    def end(self, subject: str, agent_name: str = "python") -> RoleGrant | None:
+        """Ends a subject's roles without disowning its past acts (srad/authorization.md D65; Java's
+        ``GroupWarrants.end``): a newer grant naming the same roles, from MAX_GRANT_LIFETIME ago until now. It counts
+        for no act from now on, and for every act stamped in its span, so what the party did while it held the roles
+        still merges at a replica that hears it late. It is written under a lease of the grant's longest span, so it
+        outlives the grant it ends and stays while such acts can arrive. None when the subject has no counted grant
+        naming roles; revoke (``revoke``) for cause."""
+        index = self.index
+        if index is None:
+            raise ValueError("the founder of this warranted group is not known yet")
+        now = self.peer._now_ms()
+        current = index.grant(subject, now)
+        if current is None or current.revokes:
+            return None
+        identity = self.peer.identity
+        ended = RoleGrant(self.peer.group, subject, current.roles, index.book_version(now), current.version + 1,
+                          f"{int(now)}:0:{identity.peer_id}", instant_text(now - MAX_GRANT_LIFETIME_MILLIS),
+                          instant_text(now), identity.peer_id, identity.public_raw).signed(identity)
+        self.peer.write_entry(SPACE, GRANT_TYPE, ended.to_map(), agent_name=agent_name,
+                              lease_millis=MAX_GRANT_LIFETIME_MILLIS)
+        return ended
 
 
 def _stamp_le(a, b) -> bool:

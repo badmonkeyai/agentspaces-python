@@ -1,0 +1,2278 @@
+{
+  "version" : 1,
+  "rule" : "SPEC §7.3, The caught-up state; srad/replica-caught-up.md §2.5",
+  "generator" : "agentspaces-space CatchUpRuleTest (-Dcaughtup.write=true)",
+  "traces" : [ {
+    "name" : "local",
+    "about" : "a local space is caught up from the start and ignores every event",
+    "local" : true,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 10,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PULLED"
+    }, {
+      "at" : 400000,
+      "op" : "tick"
+    }, {
+      "at" : 500000,
+      "op" : "leave",
+      "peer" : "P"
+    }, {
+      "at" : 900000,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 900000,
+      "op" : "deadline",
+      "expect" : null
+    } ],
+    "expect" : [ ]
+  }, {
+    "name" : "covered-by-pull",
+    "about" : "E3: a pull answered with nothing left covers the replica",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "deadline",
+      "expect" : 30000
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "P"
+    }, {
+      "at" : 100,
+      "op" : "deadline",
+      "expect" : 300000
+    }, {
+      "at" : 2400,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PULLED"
+    }, {
+      "at" : 2400,
+      "op" : "deadline",
+      "expect" : null
+    } ],
+    "expect" : [ {
+      "at" : 2400,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 2400,
+      "covers" : [ "P" ],
+      "holders" : [ "P" ],
+      "by" : "P",
+      "how" : "PULLED"
+    } ]
+  }, {
+    "name" : "remainder-is-no-cover",
+    "about" : "a holder whose answers keep a remainder never covers; the ceiling ends it",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "P"
+    }, {
+      "at" : 5000,
+      "op" : "held",
+      "peer" : "P"
+    }, {
+      "at" : 29999,
+      "op" : "tick"
+    }, {
+      "at" : 30000,
+      "op" : "tick"
+    }, {
+      "at" : 299999,
+      "op" : "tick"
+    }, {
+      "at" : 300000,
+      "op" : "tick"
+    } ],
+    "expect" : [ {
+      "at" : 300000,
+      "state" : "CAUGHT_UP",
+      "reason" : "CEILING",
+      "took" : 300000,
+      "covers" : [ ],
+      "holders" : [ "P" ]
+    } ]
+  }, {
+    "name" : "alone",
+    "about" : "no member in view: alone exactly at the bound",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "deadline",
+      "expect" : 30000
+    }, {
+      "at" : 29999,
+      "op" : "tick"
+    }, {
+      "at" : 30000,
+      "op" : "tick"
+    } ],
+    "expect" : [ {
+      "at" : 30000,
+      "state" : "CAUGHT_UP",
+      "reason" : "ALONE",
+      "took" : 30000,
+      "covers" : [ ],
+      "holders" : [ ]
+    } ]
+  }, {
+    "name" : "alone-beside-a-non-holder",
+    "about" : "a member in view that never names the space does not delay alone",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 29999,
+      "op" : "tick"
+    }, {
+      "at" : 30000,
+      "op" : "tick"
+    } ],
+    "expect" : [ {
+      "at" : 30000,
+      "state" : "CAUGHT_UP",
+      "reason" : "ALONE",
+      "took" : 30000,
+      "covers" : [ ],
+      "holders" : [ ]
+    } ]
+  }, {
+    "name" : "alone-from-the-last-admission",
+    "about" : "the lone bound counts from the later of opening and the last admission",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 10000,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 10000,
+      "op" : "deadline",
+      "expect" : 40000
+    }, {
+      "at" : 30000,
+      "op" : "tick"
+    }, {
+      "at" : 39999,
+      "op" : "tick"
+    }, {
+      "at" : 40000,
+      "op" : "tick"
+    } ],
+    "expect" : [ {
+      "at" : 40000,
+      "state" : "CAUGHT_UP",
+      "reason" : "ALONE",
+      "took" : 40000,
+      "covers" : [ ],
+      "holders" : [ ]
+    } ]
+  }, {
+    "name" : "a-holder-delays-alone",
+    "about" : "a holder in view stops the lone bound; when it leaves, the bound applies again",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 1000,
+      "op" : "held",
+      "peer" : "P"
+    }, {
+      "at" : 1000,
+      "op" : "deadline",
+      "expect" : 300000
+    }, {
+      "at" : 30000,
+      "op" : "tick"
+    }, {
+      "at" : 49999,
+      "op" : "tick"
+    }, {
+      "at" : 50000,
+      "op" : "leave",
+      "peer" : "P"
+    } ],
+    "expect" : [ {
+      "at" : 50000,
+      "state" : "CAUGHT_UP",
+      "reason" : "ALONE",
+      "took" : 50000,
+      "covers" : [ ],
+      "holders" : [ ]
+    } ]
+  }, {
+    "name" : "cover-from-outside-the-view",
+    "about" : "evidence from a member not in view does not cover",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 100,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "MATCHED"
+    }, {
+      "at" : 200,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 30199,
+      "op" : "tick"
+    }, {
+      "at" : 30200,
+      "op" : "tick"
+    } ],
+    "expect" : [ {
+      "at" : 30200,
+      "state" : "CAUGHT_UP",
+      "reason" : "ALONE",
+      "took" : 30200,
+      "covers" : [ ],
+      "holders" : [ ]
+    } ]
+  }, {
+    "name" : "held-without-view",
+    "about" : "a member that named the space before it entered the view is a holder once in view",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "P"
+    }, {
+      "at" : 200,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 200,
+      "op" : "deadline",
+      "expect" : 300000
+    }, {
+      "at" : 900,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PROBED"
+    } ],
+    "expect" : [ {
+      "at" : 900,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 900,
+      "covers" : [ "P" ],
+      "holders" : [ "P" ],
+      "by" : "P",
+      "how" : "PROBED"
+    } ]
+  }, {
+    "name" : "peers-2",
+    "about" : "two distinct holders must cover",
+    "local" : false,
+    "settings" : {
+      "peers" : 2,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 100,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "MATCHED"
+    }, {
+      "at" : 500,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "AUDITED"
+    } ],
+    "expect" : [ {
+      "at" : 500,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 500,
+      "covers" : [ "P", "Q" ],
+      "holders" : [ "P", "Q" ],
+      "by" : "Q",
+      "how" : "AUDITED"
+    } ]
+  }, {
+    "name" : "one-cover-per-member",
+    "about" : "a member covers once, whatever kinds of evidence it sends",
+    "local" : false,
+    "settings" : {
+      "peers" : 2,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 100,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PULLED"
+    }, {
+      "at" : 200,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PROBED"
+    }, {
+      "at" : 300,
+      "op" : "held",
+      "peer" : "Q"
+    }, {
+      "at" : 299999,
+      "op" : "tick"
+    }, {
+      "at" : 300000,
+      "op" : "tick"
+    } ],
+    "expect" : [ {
+      "at" : 300000,
+      "state" : "CAUGHT_UP",
+      "reason" : "CEILING",
+      "took" : 300000,
+      "covers" : [ "P" ],
+      "holders" : [ "P", "Q" ]
+    } ]
+  }, {
+    "name" : "peers-more-than-holders",
+    "about" : "with fewer holders than peers, only the ceiling ends it",
+    "local" : false,
+    "settings" : {
+      "peers" : 2,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 700,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PULLED"
+    }, {
+      "at" : 700,
+      "op" : "deadline",
+      "expect" : 300000
+    }, {
+      "at" : 299999,
+      "op" : "tick"
+    }, {
+      "at" : 300000,
+      "op" : "tick"
+    } ],
+    "expect" : [ {
+      "at" : 300000,
+      "state" : "CAUGHT_UP",
+      "reason" : "CEILING",
+      "took" : 300000,
+      "covers" : [ "P" ],
+      "holders" : [ "P" ]
+    } ]
+  }, {
+    "name" : "keeper-cover-required",
+    "about" : "while a keeper holding the space is in view, one cover must be the keeper's",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "K",
+      "keeper" : true
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "K"
+    }, {
+      "at" : 200,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "MATCHED"
+    }, {
+      "at" : 30000,
+      "op" : "tick"
+    }, {
+      "at" : 900,
+      "op" : "covered",
+      "peer" : "K",
+      "how" : "PULLED"
+    } ],
+    "expect" : [ {
+      "at" : 900,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 900,
+      "covers" : [ "Q", "K" ],
+      "holders" : [ "K", "Q" ],
+      "by" : "K",
+      "how" : "PULLED"
+    } ]
+  }, {
+    "name" : "keeper-that-holds-nothing",
+    "about" : "a keeper that never names the space does not hold the turn back",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "K",
+      "keeper" : true
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 200,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "MATCHED"
+    } ],
+    "expect" : [ {
+      "at" : 200,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 200,
+      "covers" : [ "Q" ],
+      "holders" : [ "Q" ],
+      "by" : "Q",
+      "how" : "MATCHED"
+    } ]
+  }, {
+    "name" : "keeper-leaves",
+    "about" : "a keeper holder leaving the view lets the other covers count",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "K",
+      "keeper" : true
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "K"
+    }, {
+      "at" : 200,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "PROBED"
+    }, {
+      "at" : 5000,
+      "op" : "leave",
+      "peer" : "K"
+    } ],
+    "expect" : [ {
+      "at" : 5000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 5000,
+      "covers" : [ "Q" ],
+      "holders" : [ "Q" ],
+      "by" : "Q",
+      "how" : "PROBED"
+    } ]
+  }, {
+    "name" : "keeper-flag-arrives",
+    "about" : "a member's card turning keeper while it holds the space holds the turn back",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "P"
+    }, {
+      "at" : 150,
+      "op" : "keeper",
+      "peer" : "P",
+      "keeper" : true
+    }, {
+      "at" : 200,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "MATCHED"
+    }, {
+      "at" : 300,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "AUDITED"
+    } ],
+    "expect" : [ {
+      "at" : 300,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 300,
+      "covers" : [ "Q", "P" ],
+      "holders" : [ "P", "Q" ],
+      "by" : "P",
+      "how" : "AUDITED"
+    } ]
+  }, {
+    "name" : "prefer-keeper-off",
+    "about" : "with prefer-keeper off any holder covers",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : false
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "K",
+      "keeper" : true
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "K"
+    }, {
+      "at" : 200,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "MATCHED"
+    } ],
+    "expect" : [ {
+      "at" : 200,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 200,
+      "covers" : [ "Q" ],
+      "holders" : [ "K", "Q" ],
+      "by" : "Q",
+      "how" : "MATCHED"
+    } ]
+  }, {
+    "name" : "ceiling",
+    "about" : "a holder that never completes: the ceiling, exactly",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 10,
+      "op" : "held",
+      "peer" : "P"
+    }, {
+      "at" : 10,
+      "op" : "deadline",
+      "expect" : 300000
+    }, {
+      "at" : 299999,
+      "op" : "tick"
+    }, {
+      "at" : 300000,
+      "op" : "tick"
+    } ],
+    "expect" : [ {
+      "at" : 300000,
+      "state" : "CAUGHT_UP",
+      "reason" : "CEILING",
+      "took" : 300000,
+      "covers" : [ ],
+      "holders" : [ "P" ]
+    } ]
+  }, {
+    "name" : "no-ceiling",
+    "about" : "ceiling 0: a holder that never completes keeps the replica catching up",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 0,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 10,
+      "op" : "held",
+      "peer" : "P"
+    }, {
+      "at" : 10,
+      "op" : "deadline",
+      "expect" : null
+    }, {
+      "at" : 3600000,
+      "op" : "tick"
+    } ],
+    "expect" : [ ]
+  }, {
+    "name" : "everyone-restarted-empty",
+    "about" : "empty replicas match each other: covered on empty",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 50,
+      "op" : "held",
+      "peer" : "Q"
+    }, {
+      "at" : 50,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "MATCHED"
+    } ],
+    "expect" : [ {
+      "at" : 50,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 50,
+      "covers" : [ "Q" ],
+      "holders" : [ "Q" ],
+      "by" : "Q",
+      "how" : "MATCHED"
+    } ]
+  }, {
+    "name" : "sticky",
+    "about" : "once caught up, evidence and short empty views change nothing",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 1000,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PULLED"
+    }, {
+      "at" : 10000,
+      "op" : "leave",
+      "peer" : "P"
+    }, {
+      "at" : 70000,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 70100,
+      "op" : "held",
+      "peer" : "P"
+    }, {
+      "at" : 500000,
+      "op" : "tick"
+    } ],
+    "expect" : [ {
+      "at" : 1000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 1000,
+      "covers" : [ "P" ],
+      "holders" : [ "P" ],
+      "by" : "P",
+      "how" : "PULLED"
+    } ]
+  }, {
+    "name" : "rearm",
+    "about" : "an empty view of at least rearm-after, then a member: catching up again, earned in one round",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 1000,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PULLED"
+    }, {
+      "at" : 10000,
+      "op" : "leave",
+      "peer" : "P"
+    }, {
+      "at" : 130000,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 130000,
+      "op" : "deadline",
+      "expect" : 160000
+    }, {
+      "at" : 131000,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PULLED"
+    } ],
+    "expect" : [ {
+      "at" : 1000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 1000,
+      "covers" : [ "P" ],
+      "holders" : [ "P" ],
+      "by" : "P",
+      "how" : "PULLED"
+    }, {
+      "at" : 130000,
+      "state" : "CATCHING_UP",
+      "reason" : "PENDING",
+      "took" : 0,
+      "covers" : [ ],
+      "holders" : [ ],
+      "empty" : 120000
+    }, {
+      "at" : 131000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 1000,
+      "covers" : [ "P" ],
+      "holders" : [ "P" ],
+      "by" : "P",
+      "how" : "PULLED"
+    } ]
+  }, {
+    "name" : "rearm-never",
+    "about" : "rearm-after 0 never re-arms",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 0,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 1000,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PULLED"
+    }, {
+      "at" : 10000,
+      "op" : "leave",
+      "peer" : "P"
+    }, {
+      "at" : 4000000,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    } ],
+    "expect" : [ {
+      "at" : 1000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 1000,
+      "covers" : [ "P" ],
+      "holders" : [ "P" ],
+      "by" : "P",
+      "how" : "PULLED"
+    } ]
+  }, {
+    "name" : "rearm-after-alone",
+    "about" : "a lone replica whose view stayed empty re-arms when the first member arrives",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 30000,
+      "op" : "tick"
+    }, {
+      "at" : 150000,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 150100,
+      "op" : "held",
+      "peer" : "P"
+    }, {
+      "at" : 151000,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PULLED"
+    } ],
+    "expect" : [ {
+      "at" : 30000,
+      "state" : "CAUGHT_UP",
+      "reason" : "ALONE",
+      "took" : 30000,
+      "covers" : [ ],
+      "holders" : [ ]
+    }, {
+      "at" : 150000,
+      "state" : "CATCHING_UP",
+      "reason" : "PENDING",
+      "took" : 0,
+      "covers" : [ ],
+      "holders" : [ ],
+      "empty" : 150000
+    }, {
+      "at" : 151000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 1000,
+      "covers" : [ "P" ],
+      "holders" : [ "P" ],
+      "by" : "P",
+      "how" : "PULLED"
+    } ]
+  }, {
+    "name" : "rearm-then-alone",
+    "about" : "a re-armed replica whose member never names the space turns alone again",
+    "local" : false,
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 1000,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PULLED"
+    }, {
+      "at" : 2000,
+      "op" : "leave",
+      "peer" : "P"
+    }, {
+      "at" : 200000,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 229999,
+      "op" : "tick"
+    }, {
+      "at" : 230000,
+      "op" : "tick"
+    } ],
+    "expect" : [ {
+      "at" : 1000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 1000,
+      "covers" : [ "P" ],
+      "holders" : [ "P" ],
+      "by" : "P",
+      "how" : "PULLED"
+    }, {
+      "at" : 200000,
+      "state" : "CATCHING_UP",
+      "reason" : "PENDING",
+      "took" : 0,
+      "covers" : [ ],
+      "holders" : [ ],
+      "empty" : 198000
+    }, {
+      "at" : 230000,
+      "state" : "CAUGHT_UP",
+      "reason" : "ALONE",
+      "took" : 30000,
+      "covers" : [ ],
+      "holders" : [ ]
+    } ]
+  }, {
+    "name" : "standing-caught-up-holder-covers",
+    "about" : "a holder that reports standing and does not list the space covers; a list names only whole names",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "P",
+      "standing" : true,
+      "catching" : "notes,task,tasks2"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "P"
+    }, {
+      "at" : 900,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PULLED"
+    } ],
+    "expect" : [ {
+      "at" : 900,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 900,
+      "covers" : [ "P" ],
+      "holders" : [ "P" ],
+      "by" : "P",
+      "how" : "PULLED"
+    } ]
+  }, {
+    "name" : "standing-catching-holder-does-not-cover",
+    "about" : "a holder that lists the space as catching up covers nothing; a caught-up holder then does",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "H",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "P",
+      "standing" : true,
+      "catching" : "notes,tasks"
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "H",
+      "standing" : true
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "H"
+    }, {
+      "at" : 200,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "MATCHED"
+    }, {
+      "at" : 200,
+      "op" : "deadline",
+      "expect" : 300000
+    }, {
+      "at" : 900,
+      "op" : "covered",
+      "peer" : "H",
+      "how" : "AUDITED"
+    } ],
+    "expect" : [ {
+      "at" : 900,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 900,
+      "covers" : [ "H" ],
+      "holders" : [ "H", "P" ],
+      "by" : "H",
+      "how" : "AUDITED"
+    } ]
+  }, {
+    "name" : "standing-cover-given-while-catching-stays-void",
+    "about" : "a cover given while catching up does not count once the holder is caught up; its next cover does",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "P",
+      "standing" : true,
+      "catching" : "*"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "P"
+    }, {
+      "at" : 200,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "MATCHED"
+    }, {
+      "at" : 5000,
+      "op" : "standing",
+      "peer" : "P",
+      "standing" : true
+    }, {
+      "at" : 6000,
+      "op" : "tick"
+    }, {
+      "at" : 7000,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PROBED"
+    } ],
+    "expect" : [ {
+      "at" : 7000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 7000,
+      "covers" : [ "P" ],
+      "holders" : [ "P" ],
+      "by" : "P",
+      "how" : "PROBED"
+    } ]
+  }, {
+    "name" : "standing-catching-again-voids-the-cover",
+    "about" : "a holder that says it is catching up again loses its cover until it covers once more",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 2,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "P",
+      "standing" : true
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "Q",
+      "standing" : true
+    }, {
+      "at" : 100,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PULLED"
+    }, {
+      "at" : 200,
+      "op" : "standing",
+      "peer" : "P",
+      "standing" : true,
+      "catching" : "tasks"
+    }, {
+      "at" : 300,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "PULLED"
+    }, {
+      "at" : 400,
+      "op" : "standing",
+      "peer" : "P",
+      "standing" : true
+    }, {
+      "at" : 450,
+      "op" : "tick"
+    }, {
+      "at" : 500,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PROBED"
+    } ],
+    "expect" : [ {
+      "at" : 500,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 500,
+      "covers" : [ "Q", "P" ],
+      "holders" : [ "P", "Q" ],
+      "by" : "P",
+      "how" : "PROBED"
+    } ]
+  }, {
+    "name" : "standing-old-holder-counts",
+    "about" : "a holder whose card reports no standing (an older node) counts as in step 1",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "O",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "P",
+      "standing" : true,
+      "catching" : "*"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "P"
+    }, {
+      "at" : 150,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "MATCHED"
+    }, {
+      "at" : 500,
+      "op" : "covered",
+      "peer" : "O",
+      "how" : "PULLED"
+    } ],
+    "expect" : [ {
+      "at" : 500,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 500,
+      "covers" : [ "O" ],
+      "holders" : [ "P", "O" ],
+      "by" : "O",
+      "how" : "PULLED"
+    } ]
+  }, {
+    "name" : "standing-catching-without-standing-is-unknown",
+    "about" : "a catching list without space.standing=1 is not read: the member counts as an older node",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "P",
+      "standing" : false,
+      "catching" : "tasks"
+    }, {
+      "at" : 400,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "MATCHED"
+    } ],
+    "expect" : [ {
+      "at" : 400,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 400,
+      "covers" : [ "P" ],
+      "holders" : [ "P" ],
+      "by" : "P",
+      "how" : "MATCHED"
+    } ]
+  }, {
+    "name" : "standing-catching-keeper-does-not-block",
+    "about" : "a keeper holder that is itself catching up gives no cover that counts, so it does not hold the turn back",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "K",
+      "keeper" : true
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "H",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "K",
+      "standing" : true,
+      "catching" : "*"
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "H",
+      "standing" : true
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "K"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "H"
+    }, {
+      "at" : 200,
+      "op" : "covered",
+      "peer" : "K",
+      "how" : "AUDITED"
+    }, {
+      "at" : 500,
+      "op" : "covered",
+      "peer" : "H",
+      "how" : "PULLED"
+    } ],
+    "expect" : [ {
+      "at" : 500,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 500,
+      "covers" : [ "H" ],
+      "holders" : [ "K", "H" ],
+      "by" : "H",
+      "how" : "PULLED"
+    } ]
+  }, {
+    "name" : "group-restart-falls-back-keeper-first",
+    "about" : "every holder catches up: at the lone bound covers count again, the keeper's named",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "K",
+      "keeper" : true
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "K",
+      "standing" : true,
+      "catching" : "*"
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "Q",
+      "standing" : true,
+      "catching" : "*"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "K"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "Q"
+    }, {
+      "at" : 200,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "MATCHED"
+    }, {
+      "at" : 300,
+      "op" : "covered",
+      "peer" : "K",
+      "how" : "AUDITED"
+    }, {
+      "at" : 300,
+      "op" : "deadline",
+      "expect" : 30000
+    }, {
+      "at" : 29999,
+      "op" : "tick"
+    }, {
+      "at" : 30000,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "MATCHED"
+    }, {
+      "at" : 30000,
+      "op" : "covered",
+      "peer" : "K",
+      "how" : "AUDITED"
+    }, {
+      "at" : 30000,
+      "op" : "tick"
+    }, {
+      "at" : 30000,
+      "op" : "deadline",
+      "expect" : null
+    } ],
+    "expect" : [ {
+      "at" : 30000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 30000,
+      "covers" : [ "Q", "K" ],
+      "holders" : [ "K", "Q" ],
+      "by" : "K",
+      "how" : "AUDITED",
+      "fallback" : true
+    } ]
+  }, {
+    "name" : "group-restart-waits-for-the-keeper",
+    "about" : "in the fallback a keeper holder must still cover; it turns on the keeper's cover",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "K",
+      "keeper" : true
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "K",
+      "standing" : true,
+      "catching" : "*"
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "Q",
+      "standing" : true,
+      "catching" : "tasks"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "K"
+    }, {
+      "at" : 200,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "MATCHED"
+    }, {
+      "at" : 30000,
+      "op" : "tick"
+    }, {
+      "at" : 30000,
+      "op" : "deadline",
+      "expect" : 300000
+    }, {
+      "at" : 30500,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "MATCHED"
+    }, {
+      "at" : 31000,
+      "op" : "covered",
+      "peer" : "K",
+      "how" : "PULLED"
+    } ],
+    "expect" : [ {
+      "at" : 31000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 31000,
+      "covers" : [ "Q", "K" ],
+      "holders" : [ "K", "Q" ],
+      "by" : "K",
+      "how" : "PULLED",
+      "fallback" : true
+    } ]
+  }, {
+    "name" : "fallback-from-the-last-admission",
+    "about" : "the fallback's bound counts from the later of the start and the last admission",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "Q",
+      "standing" : true,
+      "catching" : "*"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "Q"
+    }, {
+      "at" : 100,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "MATCHED"
+    }, {
+      "at" : 20000,
+      "op" : "standing",
+      "peer" : "R",
+      "standing" : true,
+      "catching" : "*"
+    }, {
+      "at" : 20000,
+      "op" : "admit",
+      "peer" : "R",
+      "keeper" : false
+    }, {
+      "at" : 20100,
+      "op" : "held",
+      "peer" : "R"
+    }, {
+      "at" : 20100,
+      "op" : "deadline",
+      "expect" : 50000
+    }, {
+      "at" : 35000,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "PROBED"
+    }, {
+      "at" : 49999,
+      "op" : "tick"
+    }, {
+      "at" : 50000,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "MATCHED"
+    }, {
+      "at" : 50000,
+      "op" : "tick"
+    } ],
+    "expect" : [ {
+      "at" : 50000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 50000,
+      "covers" : [ "Q" ],
+      "holders" : [ "Q", "R" ],
+      "by" : "Q",
+      "how" : "MATCHED",
+      "fallback" : true
+    } ]
+  }, {
+    "name" : "caught-up-holder-ends-the-fallback",
+    "about" : "a holder free of catching up that arrives before the bound is the one that must cover",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "Q",
+      "standing" : true,
+      "catching" : "*"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "Q"
+    }, {
+      "at" : 200,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "MATCHED"
+    }, {
+      "at" : 10000,
+      "op" : "standing",
+      "peer" : "H",
+      "standing" : true
+    }, {
+      "at" : 10000,
+      "op" : "admit",
+      "peer" : "H",
+      "keeper" : false
+    }, {
+      "at" : 10500,
+      "op" : "held",
+      "peer" : "H"
+    }, {
+      "at" : 10500,
+      "op" : "deadline",
+      "expect" : 300000
+    }, {
+      "at" : 40000,
+      "op" : "tick"
+    }, {
+      "at" : 41000,
+      "op" : "covered",
+      "peer" : "H",
+      "how" : "PULLED"
+    } ],
+    "expect" : [ {
+      "at" : 41000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 41000,
+      "covers" : [ "H" ],
+      "holders" : [ "Q", "H" ],
+      "by" : "H",
+      "how" : "PULLED"
+    } ]
+  }, {
+    "name" : "catching-holders-hold-alone-back",
+    "about" : "a catching holder that never covers holds ALONE back; the ceiling ends it",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "Q",
+      "standing" : true,
+      "catching" : "*"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "Q"
+    }, {
+      "at" : 100,
+      "op" : "deadline",
+      "expect" : 30000
+    }, {
+      "at" : 30000,
+      "op" : "tick"
+    }, {
+      "at" : 30000,
+      "op" : "deadline",
+      "expect" : 300000
+    }, {
+      "at" : 300000,
+      "op" : "tick"
+    } ],
+    "expect" : [ {
+      "at" : 300000,
+      "state" : "CAUGHT_UP",
+      "reason" : "CEILING",
+      "took" : 300000,
+      "covers" : [ ],
+      "holders" : [ "Q" ]
+    } ]
+  }, {
+    "name" : "fallback-counts-only-covers-after-it-began",
+    "about" : "a cover given before the fallback began (both empty, the holder catching) does not count at the bound; the holder's next cover does",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "J",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "J",
+      "standing" : true,
+      "catching" : "*"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "J"
+    }, {
+      "at" : 1000,
+      "op" : "covered",
+      "peer" : "J",
+      "how" : "MATCHED"
+    }, {
+      "at" : 1000,
+      "op" : "deadline",
+      "expect" : 30000
+    }, {
+      "at" : 29999,
+      "op" : "tick"
+    }, {
+      "at" : 30000,
+      "op" : "tick"
+    }, {
+      "at" : 30000,
+      "op" : "deadline",
+      "expect" : 300000
+    }, {
+      "at" : 30700,
+      "op" : "covered",
+      "peer" : "J",
+      "how" : "AUDITED"
+    }, {
+      "at" : 30700,
+      "op" : "deadline",
+      "expect" : null
+    } ],
+    "expect" : [ {
+      "at" : 30700,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 30700,
+      "covers" : [ "J" ],
+      "holders" : [ "J" ],
+      "by" : "J",
+      "how" : "AUDITED",
+      "fallback" : true
+    } ]
+  }, {
+    "name" : "fallback-standing-is-not-trusted-before-the-bound",
+    "about" : "a holder caught up only by the fallback (listed in space.catching and space.fallback) covers nothing before the bound; in the fallback its new cover counts",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "Q",
+      "standing" : true,
+      "catching" : "tasks",
+      "fallback" : "tasks"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "Q"
+    }, {
+      "at" : 200,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "PULLED"
+    }, {
+      "at" : 200,
+      "op" : "deadline",
+      "expect" : 30000
+    }, {
+      "at" : 30000,
+      "op" : "tick"
+    }, {
+      "at" : 31000,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "PULLED"
+    } ],
+    "expect" : [ {
+      "at" : 31000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 31000,
+      "covers" : [ "Q" ],
+      "holders" : [ "Q" ],
+      "by" : "Q",
+      "how" : "PULLED",
+      "fallback" : true
+    } ]
+  }, {
+    "name" : "fallback-standing-does-not-cover-beside-a-caught-up-holder",
+    "about" : "while a properly caught-up holder is in view, a holder caught up only by the fallback never covers, past the bound too; the caught-up holder's cover turns the replica",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "H",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "H",
+      "standing" : true
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "Q",
+      "standing" : true,
+      "catching" : "notes,tasks",
+      "fallback" : "*"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "H"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "Q"
+    }, {
+      "at" : 31000,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "PULLED"
+    }, {
+      "at" : 40000,
+      "op" : "tick"
+    }, {
+      "at" : 40000,
+      "op" : "deadline",
+      "expect" : 300000
+    }, {
+      "at" : 41000,
+      "op" : "covered",
+      "peer" : "H",
+      "how" : "AUDITED"
+    } ],
+    "expect" : [ {
+      "at" : 41000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 41000,
+      "covers" : [ "H" ],
+      "holders" : [ "H", "Q" ],
+      "by" : "H",
+      "how" : "AUDITED"
+    } ]
+  }, {
+    "name" : "fallback-hint-alone-is-not-read",
+    "about" : "space.fallback names only spaces space.catching lists: a name in it alone leaves the member caught up",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "P",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "P",
+      "standing" : true,
+      "fallback" : "tasks"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "P"
+    }, {
+      "at" : 500,
+      "op" : "covered",
+      "peer" : "P",
+      "how" : "PULLED"
+    } ],
+    "expect" : [ {
+      "at" : 500,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 500,
+      "covers" : [ "P" ],
+      "holders" : [ "P" ],
+      "by" : "P",
+      "how" : "PULLED"
+    } ]
+  }, {
+    "name" : "fallback-names-the-keeper-when-the-caught-up-holder-leaves",
+    "about" : "the fallback begins when the last caught-up holder leaves; the covers since the bound count and the keeper's is named",
+    "local" : false,
+    "space" : "tasks",
+    "settings" : {
+      "peers" : 1,
+      "aloneMs" : 30000,
+      "ceilingMs" : 300000,
+      "rearmMs" : 120000,
+      "preferKeeper" : true
+    },
+    "events" : [ {
+      "at" : 0,
+      "op" : "open"
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "K",
+      "keeper" : true
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "Q",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "admit",
+      "peer" : "H",
+      "keeper" : false
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "K",
+      "standing" : true,
+      "catching" : "*",
+      "fallback" : "*"
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "Q",
+      "standing" : true,
+      "catching" : "*"
+    }, {
+      "at" : 0,
+      "op" : "standing",
+      "peer" : "H",
+      "standing" : true
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "K"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "Q"
+    }, {
+      "at" : 100,
+      "op" : "held",
+      "peer" : "H"
+    }, {
+      "at" : 30500,
+      "op" : "covered",
+      "peer" : "Q",
+      "how" : "MATCHED"
+    }, {
+      "at" : 30600,
+      "op" : "covered",
+      "peer" : "K",
+      "how" : "AUDITED"
+    }, {
+      "at" : 31000,
+      "op" : "leave",
+      "peer" : "H"
+    } ],
+    "expect" : [ {
+      "at" : 31000,
+      "state" : "CAUGHT_UP",
+      "reason" : "COVERED",
+      "took" : 31000,
+      "covers" : [ "Q", "K" ],
+      "holders" : [ "K", "Q" ],
+      "by" : "K",
+      "how" : "AUDITED",
+      "fallback" : true
+    } ]
+  } ]
+}

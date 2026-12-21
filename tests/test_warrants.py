@@ -17,6 +17,7 @@
 WarrantsIndex judges (standing, officers, postures, stamps, D25, the delegation expiry, D27), and a
 warranted group of in-process Python peers refuses a forbidden write locally and at every replica."""
 
+import base64
 import json
 import pathlib
 
@@ -65,8 +66,8 @@ def test_every_record_vector_reads_as_its_case_says():
     founders = w.RoleBook.read(_bytes("warrants_role_book_cbor"))
     verdicts = []
     for c in _vector("warrants_cases"):
-        if c["record"] in ("kind", "replace"):
-            continue  # D36 and D46 cases have their own tests
+        if c["record"] in ("kind", "replace", "act"):
+            continue  # D36, D46 and D65 cases have their own tests
         data = _bytes(c["vector"])
         try:
             if c["record"] == "book":
@@ -122,6 +123,21 @@ def test_every_replace_case_replaces_or_is_outranked_as_it_says():
     assert {c["verdict"] for c in cases} == {"replaces", "outranked"}
 
 
+def test_each_act_case_counts_the_grant_by_the_acts_own_time_d65():
+    """D65 (2026-12-15): whether a counted grant counts for an act, judged at the act's own time (``counts_for``): an
+    ended grant that names roles for an act stamped while it was live, a revocation for no act, a live grant for any
+    act."""
+    cases = [c for c in _vector("warrants_cases") if c["record"] == "act"]
+    assert len(cases) == 5
+    for c in cases:
+        g = w.RoleGrant.read(_bytes(c["vector"]))
+        now = w._instant_nanos(c["now"]) // 1_000_000
+        act = w._instant_nanos(c["act"]) // 1_000_000 if c.get("act") is not None else None
+        got = "counts" if w.counts_for(g, now, act) else "not-counted"
+        assert got == c["verdict"], f"{c['vector']}: {c['why']}"
+    assert {c["verdict"] for c in cases} == {"counts", "not-counted"}
+
+
 def test_the_roles_hint_carries_the_worker_grant():
     grants = w.read_hint(_vector("warrants_roles_hint"))
     assert grants == [w.RoleGrant.read(_bytes("warrants_role_grant_cbor"))]
@@ -148,13 +164,54 @@ def test_a_reader_refuses_what_is_not_the_wire_encoding():
 
 def test_the_golden_file_holds_no_warrants_vector_this_suite_does_not_read():
     keys = {k for k in GOLDEN if k.startswith("warrants_")}
-    assert len(keys) == 19
+    assert len(keys) == 20
     for c in GOLDEN["warrants_cases"]:
         if "vector" in c:
             _READ.add(c["vector"])
     _READ.update({"warrants_permission_cases", "warrants_permission_malformed", "warrants_roles_hint",
                   "warrants_cases"})
     assert keys <= _READ
+
+
+def test_the_person_grant_vector_decodes_verifies_and_re_encodes_byte_for_byte():
+    """srad/person-subject.md (SPEC §7.5a draft, 2026-12-20): the founder grants the custom role analyst to
+    ``person:<sha-256 of https://idp.example.org|ana>``; its case row says valid."""
+    data = _bytes("warrants_role_grant_person_cbor")
+    grant = w.RoleGrant.read(data)
+    assert grant.encode() == data and grant.verifies()
+    assert grant.subject == w.person_subject("https://idp.example.org", "ana")
+    assert w.is_person_subject(grant.subject) and grant.roles == ("analyst",)
+    row = next(c for c in GOLDEN["warrants_cases"] if c.get("vector") == "warrants_role_grant_person_cbor")
+    now = w._instant_nanos(row["now"]) // 1_000_000
+    assert (row["record"], row["signer"], row["verdict"]) == ("grant", "founder", "valid")
+    assert w.grant_refusal(grant, row["signer"]) is None and grant.live_at(now)
+    resigned = w.RoleGrant(grant.group, grant.subject, grant.roles, grant.book, grant.version, grant.issued_at,
+                           grant.not_before, grant.not_after, grant.issuer, grant.issuer_key, grant.sig)
+    assert resigned.encode() == data
+
+
+def test_a_person_subject_is_the_digest_of_issuer_and_sub_and_names_custom_roles_only():
+    import hashlib
+    subject = w.person_subject("https://idp.example.org", "ana")
+    assert subject == "person:" + hashlib.sha256("https://idp.example.org|ana".encode("utf-8")).hexdigest()
+    assert w.is_person_subject(subject) and w.is_subject(subject)
+    for bad in ("person:" + "A" * 64, "person:" + "a" * 63, "person:ana", "person:", "person:" + "a" * 65):
+        assert not w.is_person_subject(bad) and not w.is_subject(bad), bad
+    with pytest.raises(ValueError):
+        w.person_subject("", "ana")
+    with pytest.raises(ValueError):
+        w.person_subject("https://idp.example.org", "")
+    assert w.new_grant(FOUNDER, GROUP, subject, ["analyst"], T0).subject == subject
+    for built_in in w.BUILT_IN:
+        with pytest.raises(w.WarrantsError, match="person"):
+            w.new_grant(FOUNDER, GROUP, subject, ["analyst", built_in], T0)
+    # the roles hint never carries a person grant, written or read
+    person = w.new_grant(FOUNDER, GROUP, subject, ["analyst"], T0)
+    with pytest.raises(w.WarrantsError, match="person"):
+        w.hint([person])
+    smuggled = base64.urlsafe_b64encode(cbor.dumps([person.to_map()])).rstrip(b"=").decode("ascii")
+    with pytest.raises(w.WarrantsError, match="person"):
+        w.read_hint(smuggled)
 
 
 # ------------------------------------------------------------------ the index
@@ -367,6 +424,37 @@ def test_a_delegation_proves_its_subject_until_its_expiry_and_only_while_its_sig
 
 # ------------------------------------------------------------------ a warranted group of Python peers
 
+def test_a_person_grant_is_looked_up_only_and_never_gives_an_agent_a_right():
+    """Java's WarrantsIndexTest.aPersonGrantIsLookedUpOnlyAndNeverGivesAnAgentARight: ``person_roles`` answers the
+    live counted grant's roles the counted book defines with no permission; no agent, peer or delegation is judged
+    under the subject (no write, take, read, standing or officer)."""
+    ana = w.person_subject("https://idp.example.org", "ana")
+    index = w.WarrantsIndex(GROUP, FOUNDER.peer_id)
+    granted = w.new_grant(FOUNDER, GROUP, ana, ["analyst", "worker"], T0, lifetime_ms=10 * DAY)
+    index.offer_grant(granted, T0)
+    assert index.person_roles(ana, T0) == set(), "empty with no book"
+    index.offer_book(_book(roles={"analyst": ("Acknowledges", []),
+                                  "worker": ("Takes jobs", ["take jobs any", "write ledger"])}), T0)
+    assert index.person_roles(ana, T0) == {"analyst"}, "a role that carries a permission never counts for a person"
+    assert index.person_roles(w.person_subject("https://idp.example.org", "bo"), T0) == set()
+    with pytest.raises(ValueError):
+        index.person_roles(w.peer_subject(MEMBER_ID.peer_id), T0)
+    assert index.held_until(ana) == granted.not_after_ms and index.held_until("person:" + "0" * 64) is None
+    for who in (FOUNDER, MEMBER_ID, OTHER_ID):
+        agent = _agent(who)
+        assert ana not in index.subjects_of(agent, T0)
+        if who is not FOUNDER:
+            assert index.roles(agent, T0) == {"member"}
+            assert not index.is_officer(agent, T0)
+            assert not index.judge(agent, w.WRITE, "ledger", None, True, None, T0).permitted
+            assert not index.judge(agent, w.TAKE, "jobs", None, False, None, T0).permitted
+            assert not index.judge(agent, w.READ, "ledger", None, False, None, T0).permitted
+            assert index.standing(who.peer_id, T0) == w.NONE
+    assert index.person_roles(ana, T0 + 10 * DAY) == set(), "expired"
+    index.offer_grant(w.new_grant(FOUNDER, GROUP, ana, [], T0 + DAY, version=2), T0 + DAY)
+    assert index.person_roles(ana, T0 + DAY) == set(), "revoked"
+
+
 class _Peer(NetPeer):
     """A fleet peer with a chosen identity."""
 
@@ -527,3 +615,240 @@ def test_a_take_heard_before_its_entry_waits_and_is_judged_by_the_entrys_writer_
     assert _held(later, job2) and later.states[job2].get("completed"), "the completion authenticates once judged"
     assert later._claim_of(job2)["holder"] == _agent(MEMBER_ID)
     assert later.warrants.index.refusals.counts() == {}
+
+
+# ------------------------------------------------------------------ D65: an act's own time
+
+def test_an_ended_grant_counts_for_acts_stamped_while_it_was_live_and_a_revocation_for_none_d65():
+    """D65 at the judge: a grant ended (written again with notAfter now) still counts for an act stamped before the
+    end, not for one stamped after it nor one judged as it happens; a revocation counts for no act, whenever stamped;
+    an act time at or after the judge's clock counts for nothing more than the judge's clock does."""
+    index = w.WarrantsIndex(GROUP, FOUNDER.peer_id)
+    index.offer_book(_book(), T0)
+    m, x = _agent(MEMBER_ID), _agent(OTHER_ID)
+    person = {"subject": "person:ana"}
+    for who in (MEMBER_ID, OTHER_ID):
+        index.offer_grant(w.new_grant(FOUNDER, GROUP, w.peer_subject(who.peer_id), ["poster"], T0), T0)
+    before = T0 + 60_000
+    assert index.judge(m, w.WRITE, "chat", None, True, person, before).permitted
+    ended_at = T0 + 120_000
+    current = index.grant(w.peer_subject(MEMBER_ID.peer_id), ended_at)
+    ended = w.RoleGrant(GROUP, current.subject, current.roles, 1, current.version + 1, f"{ended_at}:0:{FOUNDER.peer_id}",
+                        w.instant_text(ended_at - w.MAX_GRANT_LIFETIME_MILLIS), w.instant_text(ended_at),
+                        FOUNDER.peer_id, FOUNDER.public_raw).signed(FOUNDER)
+    index.offer_grant(ended, ended_at)
+    index.offer_grant(w.new_grant(FOUNDER, GROUP, w.peer_subject(OTHER_ID.peer_id), [], ended_at, version=2), ended_at)
+    now = ended_at + 60_000
+    assert index.grant(w.peer_subject(MEMBER_ID.peer_id), now) == ended
+    assert index.judge(m, w.WRITE, "chat", None, True, person, now, before).permitted, "an act stamped before the end"
+    assert not index.judge(m, w.WRITE, "chat", None, True, person, now, ended_at + 1).permitted, "stamped after"
+    refused = index.judge(m, w.WRITE, "chat", None, True, person, now)
+    assert not refused.permitted and refused.reason == "stamp", "an act judged now"
+    assert not index.judge(m, w.WRITE, "chat", None, True, person, now, now).permitted, "an act time is before now"
+    assert not index.judge(x, w.WRITE, "chat", None, True, person, now, before).permitted, "a revocation, for no act"
+    assert index.roles(m, now) == {"member"}
+
+
+def test_a_late_replica_merges_what_an_ended_writer_did_while_it_held_the_role_and_nothing_revoked_d65():
+    """D65 (Java's WarrantedSpaceTest.anEndedGrantStillCountsForWhatItsHolderDidWhileItHeldTheRoleAndARevocationForNothing):
+    a door writes a stamped person line and claims a job, then the founder ends its grant; a second door does the same
+    and is revoked. A replica that joins only afterwards, and so judges both lines and both claims late, merges the
+    ended door's line and claim, written while it held the role, and refuses the revoked door's. The ended door's own
+    replica refuses its write after the end."""
+    ended_id, revoked_id = _id("d65-ended"), _id("d65-revoked")
+    network, clock, (f, e, r) = _fleet(FOUNDER, ended_id, revoked_id)
+    f.warrants.write_book(spaces={"chat": ("guarded", ["subject"]), "jobs": "guarded"},
+                          roles={"scribe": ("Writes person lines and takes jobs",
+                                            ["write chat own stamp subject", "take jobs any"])})
+    for who in (ended_id, revoked_id):
+        f.warrants.grant(w.peer_subject(who.peer_id), ["scribe"])
+    assert all("scribe" in p.warrants.roles() for p in (e, r)), "the book and both grants reach the doors"
+
+    line_e = e.write_entry("chat", "Line#v1", {"text": "before the end"}, tags={"subject": "person:ana"})
+    line_r = r.write_entry("chat", "Line#v1", {"text": "before the revocation"}, tags={"subject": "person:bo"})
+    job_e = f.write_entry("jobs", "Job#v1", {"n": 1})
+    job_r = f.write_entry("jobs", "Job#v1", {"n": 2})
+    jobs_space = f.states[job_e]["record"]["spaceId"]
+
+    def claim(holder, entry_id):
+        stamp = clock.millis
+        return wire.signed_claim(wire.take_claim(entry_id, jobs_space, 1, f"{stamp}:0:{_agent(holder)}",
+                                                 _agent(holder), 0.0, stamp + 3_600_000), holder)
+
+    claim_e, claim_r = claim(ended_id, job_e), claim(revoked_id, job_r)
+    assert all(_held(f, x) for x in (line_e, line_r)), "the founder merges both lines while their writers hold the role"
+    before = clock.millis
+
+    clock.advance(60_000)
+    ended_at = clock.millis
+    ending = f.warrants.end(w.peer_subject(ended_id.peer_id))
+    assert ending is not None and ending.roles == ("scribe",) and ending.not_after_ms == ended_at
+    f.warrants.revoke(w.peer_subject(revoked_id.peer_id))
+    assert f.warrants.end(w.peer_subject(revoked_id.peer_id)) is None, "a revocation has nothing to end"
+    assert "scribe" not in e.warrants.roles() and "scribe" not in r.warrants.roles()
+    clock.advance(60_000)
+    with pytest.raises(w.SpaceAdmissionError):
+        e.write_entry("chat", "Line#v1", {"text": "after the end"}, tags={"subject": "person:ana"})
+
+    late = _Peer(network, _id("d65-late"), clock, FOUNDER.peer_id)
+    late.enable_warrants()
+    late.warrants.learn("chat")
+    late.warrants.learn("jobs")
+    for d in [d for d in f.states.values() if d["record"]["type"] in (w.BOOK_TYPE, w.GRANT_TYPE)]:
+        late._fold(d)
+    assert late.warrants.index.grant(w.peer_subject(ended_id.peer_id), clock.millis) == ending
+    for d in (e.states[line_e], r.states[line_r], f.states[job_e], f.states[job_r]):
+        late._fold(d)
+    late._fold_claim(job_e, claim_e)
+    late._fold_claim(job_r, claim_r)
+    assert _held(late, line_e), "the ended door's line, written while it held the role"
+    assert not _held(late, line_r), "not the revoked door's"
+    assert late.warrants.index.refusals.count("chat", "write", "stamp") == 1
+    assert (late._claim_of(job_e) or {}).get("holder") == _agent(ended_id), "the ended door's claim, made while live"
+    assert late._claim_of(job_r) is None, "not the revoked door's"
+    assert late.warrants.index.refusals.count("jobs", "take", "no-grant") == 1
+
+    index, now, person = late.warrants.index, clock.millis, {"subject": "person:ana"}
+    assert index.judge(_agent(ended_id), w.WRITE, "chat", None, True, person, now, before).permitted
+    assert not index.judge(_agent(ended_id), w.WRITE, "chat", None, True, person, now, ended_at + 1).permitted
+    assert not index.judge(_agent(ended_id), w.WRITE, "chat", None, True, person, now).permitted
+    assert not index.judge(_agent(revoked_id), w.WRITE, "chat", None, True, person, now, before).permitted
+
+
+def test_a_person_grant_is_written_renewed_and_looked_up_but_never_hinted():
+    """Java's WarrantedSpaceTest.aPersonGrantIsWrittenRenewedAndLookedUpButNeverHinted: the signer writes a person
+    grant of a role with no permission, every replica looks it up, the signer refuses a permission-bearing role, and
+    a person grant handed to a peer never rides its ``aspace:roles`` hint."""
+    ana = w.person_subject("https://idp.example.org", "ana")
+    network, clock, (f, m) = _fleet(FOUNDER, MEMBER_ID)
+    f.warrants.write_book(spaces={"jobs": "guarded"},
+                          roles={"analyst": ("Acknowledges", []), "worker": ("Takes jobs", ["take jobs any"])})
+    g = f.warrants.grant(ana, ["analyst"])
+    assert m.warrants.index.person_roles(ana, clock.millis) == {"analyst"}
+    with pytest.raises(ValueError, match="permission"):
+        f.warrants.grant(ana, ["worker"])
+    assert m.warrants.index.grant(ana, clock.millis) == g
+    renewed = f.warrants.grant(ana, ["analyst"])
+    assert renewed.version == g.version + 1 and m.warrants.index.person_roles(ana, clock.millis) == {"analyst"}
+    worker = w.new_grant(FOUNDER, GROUP, w.peer_subject(OTHER_ID.peer_id), ["worker"], T0)
+    person = w.new_grant(FOUNDER, GROUP, ana, ["analyst"], T0)
+    late = _Peer(network, OTHER_ID, clock, FOUNDER.peer_id)
+    late.enable_warrants(grants=[person, worker])
+    assert w.read_hint(late.resource_hints[w.ROLES_HINT]) == [worker], "the person grant never rides the hint"
+    late.introduce()
+    assert all(not g.subject.startswith(w.PERSON_PREFIX)
+               for g in w.read_hint(late.resource_hints[w.ROLES_HINT]))
+
+
+def test_a_revocation_is_kept_until_the_revoked_grant_would_have_expired():
+    """Task 3fd3cc49 (Java's WarrantedSpaceTest.aRevocationIsKeptUntilTheRevokedGrantWouldHaveExpired): a revocation's
+    notAfter and its entry's lease reach the latest notAfter held for the subject, so a fresh replica at day 29 finds
+    the revocation beside the 30-day grant it revokes, and at day 31 both have lapsed."""
+    from agentspaces.peer import lease_of
+    ana = w.person_subject("https://idp.example.org", "ana")
+    network, clock, (f, m) = _fleet(FOUNDER, MEMBER_ID)
+    f.warrants.write_book(spaces={"jobs": "guarded"}, roles={"analyst": ("Acknowledges", [])})
+    subjects = (ana, w.peer_subject(OTHER_ID.peer_id))
+    grants = [f.warrants.grant(s, ["analyst"], w.MAX_GRANT_LIFETIME_MILLIS) for s in subjects]
+    clock.advance(60_000)
+    revocations = [f.warrants.revoke(s) for s in subjects]
+    for g, r in zip(grants, revocations):
+        assert r.revokes and r.not_after_ms >= g.not_after_ms, "it lives as long as the grant it revokes"
+        assert r.not_after_ms - r.not_before_ms <= w.MAX_GRANT_LIFETIME_MILLIS
+    short = w.peer_subject(_id("short").peer_id)
+    f.warrants.grant(short, ["analyst"], DAY)
+    assert f.warrants.revoke(short).not_after_ms - clock.millis == w.DEFAULT_GRANT_LIFETIME_MILLIS, "at least 7 days"
+
+    def fresh(at_ms):
+        clock.millis = at_ms
+        replica = w.WarrantsIndex(GROUP, FOUNDER.peer_id)
+        for d in f.states.values():
+            record = d["record"]
+            if record["type"] in (w.BOOK_TYPE, w.GRANT_TYPE) and int(lease_of(d).get("expiresAtMillis", 0)) > at_ms:
+                value = f.warrants._record_value(d)
+                (replica.offer_book if record["type"] == w.BOOK_TYPE else replica.offer_grant)(value, at_ms)
+        return replica
+
+    day29 = fresh(T0 + 29 * DAY)
+    for s in subjects:
+        assert day29.grant(s, clock.millis).revokes, "day 29: the fresh replica counts the revocation"
+    assert day29.person_roles(ana, clock.millis) == set()
+    day31 = fresh(T0 + 31 * DAY)
+    for s in subjects:
+        assert day31.grant(s, clock.millis) is None, "day 31: both lapsed"
+
+
+# ------------------------------------------------------------------ SPEC §7.4 rule two under the warrants
+
+def _store_race(seed: str, revoke: bool, completed_first: bool):
+    """SPEC §7.4 rule two (the store race) in a warranted group, as Java's ``ReplicatedSpace.noteOutbidCompletion``
+    judges it: the reader's claim on the founder's job keeps the entry over the rival's, stamped later at the same
+    epoch and admitted when it merged (both hold ``worker``); the rival never heard of the reader's claim and
+    completed. The reader hears the displaced claim, then (when ``revoke``) the founder's revocation of the rival, a
+    minute on, then the rival's completion in a frame of its own. When ``completed_first`` the reader already did
+    the work. Its own reader and rival: an HLC is per node and process-wide. Returns the reader, the job, the
+    completion, and the take refusals the reader counted for that completion."""
+    reader_id, rival_id = _id(f"{seed}-r"), _id(f"{seed}-x")
+    network, clock, (f, r) = _fleet(FOUNDER, reader_id)
+    f.warrants.write_book(spaces={"jobs": "guarded"}, roles={"worker": ("Takes jobs", ["take jobs any"])})
+    for who in (reader_id, rival_id):
+        f.warrants.grant(w.peer_subject(who.peer_id), ["worker"])
+    job = f.write_entry("jobs", "Job#v1", {"n": 1})
+    space_id = f.states[job]["record"]["spaceId"]
+
+    def take(identity: Identity, at: int) -> dict:
+        return wire.signed_claim(wire.take_claim(job, space_id, 1, f"{at}:0:{_agent(identity)}", _agent(identity),
+                                                 0.0, at + 3_600_000), identity)
+
+    r._fold_claim(job, take(reader_id, T0 + 1))
+    displaced = take(rival_id, T0 + 2)
+    r._fold_claim(job, displaced)  # stamped later: the reader's claim displaces it
+    assert r._claim_of(job)["holder"] == _agent(reader_id)
+    assert displaced in r._displaced_claims[job], "admitted when it merged, and displaced"
+    completion = wire.sign_state({**f.states[job], "completed": True}, rival_id, None, T0 + 3)
+    if completed_first:
+        r.complete_entry("jobs", job, holder=_agent(reader_id), epoch=1)
+    if revoke:
+        clock.advance(60_000)
+        f.warrants.revoke(w.peer_subject(rival_id.peer_id))
+        assert r.warrants.index.grant(w.peer_subject(rival_id.peer_id), clock.millis).revokes
+    before = _take_refusals(r)
+    r._fold(completion)
+    return r, job, completion, _take_refusals(r) - before
+
+
+def _take_refusals(peer) -> int:
+    """The refusals of a take in ``jobs`` a peer counted, for any reason."""
+    return sum(n for key, n in peer.warrants.index.refusals.counts().items() if key.startswith("jobs|take|"))
+
+
+def test_rule_two_under_the_warrants_an_unadmitted_displaced_holders_completion_is_neither_noted_nor_counted():
+    """Revoked after its claim merged (an unadmitted claim is refused at fold and never becomes displaced): the
+    rival's completion is judged a TAKE at its claim's own stamp (D65), refused and counted, and neither noted for
+    the reader's take nor counted as a duplicate once the reader did the work."""
+    r, job, completion, refused = _store_race("outbid-unadmitted", revoke=True, completed_first=False)
+    assert not r.knows_displaced_completion(job), "a revoked holder's completion is no evidence"
+    assert refused == 1, "the holder's take of the entry is refused, at its claim's stamp, and counted"
+    assert not r.states[job].get("completed"), "the completion itself stays dropped"
+    assert r.complete_entry("jobs", job, holder=r.identity.agent("python"), epoch=1) is False, "the reader does the work"
+    assert r.displaced_acknowledged == 0 and r.states[job].get("completed")
+    r._fold(completion)  # heard again after the reader completed: still no duplicate
+    assert r.duplicate_completions == 0
+    assert _take_refusals(r) == 2
+
+    done, _, _, refused = _store_race("outbid-unadmitted-done", revoke=True, completed_first=True)
+    assert done.duplicate_completions == 0, "nor counted as a duplicate of the reader's own completion"
+    assert refused == 1
+
+
+def test_rule_two_under_the_warrants_an_admitted_displaced_holders_completion_is_noted_and_acknowledged():
+    r, job, _, refused = _store_race("outbid-admitted", revoke=False, completed_first=False)
+    assert not r.states[job].get("completed"), "the displaced completion itself stays dropped"
+    assert r.knows_displaced_completion(job), "the admitted rival's completion is noted"
+    assert refused == 0
+    assert r.complete_entry("jobs", job, holder=r.identity.agent("python"), epoch=1) is True, "an acknowledgement"
+    assert r.displaced_acknowledged == 1 and r.states[job].get("completed")
+
+    done, _, _, refused = _store_race("outbid-admitted-done", revoke=False, completed_first=True)
+    assert done.duplicate_completions == 1, "the reader did the work too: counted once as a duplicate"
+    assert refused == 0

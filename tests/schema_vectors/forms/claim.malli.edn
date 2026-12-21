@@ -1,0 +1,12 @@
+;; The claim schema as a Clojure program writes it (D24). Comments, commas,
+;; layout and the order of property maps are not part of its digest.
+[:map {:closed true}
+ [:claimId [:and :string [:re "^C-[0-9]+$"]]]
+ [:amount [:string {:json-schema/format "decimal"}]]
+ [:reported {:optional true} [:string {:json-schema/format "date"}]]
+ [:qty {:optional true} [:int {:max 10, :min 0}]]   ; bounds in any order
+ [:score {:optional true} number?]
+ [:status {:optional true} [:enum "Intake" "Closed"]]
+ [:tags {:optional true} [:vector {:min 1 :max 5} [:string {:min 1}]]]
+ #_[:legacy :string]
+ [:note {:optional true} [:maybe :string]]]

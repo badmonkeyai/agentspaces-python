@@ -72,7 +72,9 @@ class SlowFetch:
 def _node(network, clock):
     peer = HeldPeer(network, GROUP, clock=clock)
     content = Content(Pipes(peer), Space(peer, "content"), MemoryStore(), seed=1)
-    pdt = Pdt(content, Space(peer, "pdt"), NodeStore(), seed=1)
+    # scheduled=False: every step here is driven by hand (a read, a tick), and the facade's own loop would follow the
+    # writer's heads in the background, landing the very roots these tests keep missing
+    pdt = Pdt(content, Space(peer, "pdt"), NodeStore(), seed=1, scheduled=False)
     return peer, pdt
 
 

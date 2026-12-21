@@ -1,0 +1,15 @@
+{
+  "type": "record", "name": "Order", "namespace": "com.example",
+  "doc": "An order.", "aliases": ["Purchase"],
+  "fields": [
+    {"name": "id", "type": "string", "doc": "the key"},
+    {"name": "placed", "type": {"type": "int", "logicalType": "date"}},
+    {"name": "amount", "type": {"type": "bytes", "logicalType": "decimal", "precision": 9, "scale": 2}},
+    {"name": "status", "type": {"type": "enum", "name": "Status", "symbols": ["OPEN", "CLOSED"]}, "default": "OPEN"},
+    {"name": "lines", "type": {"type": "array", "items": {"type": "record", "name": "Line",
+      "fields": [{"name": "sku", "type": "string"}, {"name": "qty", "type": "int"}]}}},
+    {"name": "note", "type": ["null", "string"], "default": null},
+    {"name": "attrs", "type": {"type": "map", "values": "long"}},
+    {"name": "hash", "type": {"type": "fixed", "name": "Hash", "size": 16}}
+  ]
+}

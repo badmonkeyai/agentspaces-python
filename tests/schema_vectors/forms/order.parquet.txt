@@ -1,0 +1,11 @@
+message   Order {
+    required int64 id;
+  optional int32 placed (DATE);
+      required fixed_len_byte_array(8) amount (DECIMAL(9,2));
+  repeated binary tag (UTF8);
+  optional group lines (LIST) {
+    repeated group list { optional group element { required binary sku (STRING); required int32 qty; } }
+  }
+  optional int96 legacy_ts;
+  required int64 at (TIMESTAMP(MILLIS,true));
+}

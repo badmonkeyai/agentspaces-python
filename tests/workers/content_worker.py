@@ -49,7 +49,6 @@ def main() -> int:
     peer.connect(host, int(port))
     space = Space(peer, "content")
     content = Content(Pipes(peer), space, MemoryStore(), piece_size=PIECE)
-    content.run(0.1)
     time.sleep(1.0)
     peer.pull_space("content")
     fetch = content.fetch(root)

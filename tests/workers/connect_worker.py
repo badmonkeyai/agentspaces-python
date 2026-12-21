@@ -61,6 +61,15 @@ def main() -> int:
         peer.close()
         return 3
     cached = client.fetch("orders", {"region": "eu"}, timeout=remaining())  # the same hash: served from the space
+    # SPEC §6.1a: typed items through the card, checked against the data card in the ads
+    typed = client.items(card, {"where.region": "eu"}, timeout=remaining())
+    data_card = None
+    while typed is not None and typed.result.typed and data_card is None and time.monotonic() < deadline:
+        found = connect.schema_cards(peer, typed.result.schema.iri, typed.result.schema.version)
+        data_card = found[0] if found else None
+        if data_card is None:
+            peer.pull_ads()
+            time.sleep(0.3)
     result = connect.invoke(client.space, card, "reserve", {"sku": "A-1", "qty": "2"}, timeout=remaining())
     retry = None if result is None else connect.invoke(client.space, card, "reserve", {"sku": "A-1", "qty": "2"},
                                                        timeout=remaining(), invocation_id=result.invocationId)
@@ -75,7 +84,15 @@ def main() -> int:
               "reserved": None if result is None else result.result.get("reserved"),
               "retryOk": retry is not None and retry.ok,
               "refused": None if refused is None else refused.error,
-              "refusedRule": None if refused is None else refused.result.get("rule")}
+              "refusedRule": None if refused is None else refused.result.get("rule"),
+              "typedKeys": None if typed is None else [i.key for i in typed.items()],
+              "typedRows": None if typed is None else len(typed.result.rows),
+              "qty": None if typed is None else [v.get("qty") for v in typed.values()],
+              "amount": None if typed is None else [v.get("amount") for v in typed.values()],
+              "total": None if typed is None or typed.result.page is None else typed.result.page.total,
+              "schemaMatchesCard": typed is not None and data_card is not None
+              and data_card["access"]["digest"] == typed.result.schema.digest
+              and data_card["issuer"] == card["issuer"]}
     print(json.dumps(report, separators=(",", ":")))
     peer.close()
     return 0 if report["ok"] else 4

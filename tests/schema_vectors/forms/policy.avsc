@@ -1,0 +1,18 @@
+{
+  "type": "record", "name": "Policy", "namespace": "org.acme", "doc": "Logical types, namespaces and references (L10).",
+  "fields": [
+    {"name": "id", "type": {"type": "string", "logicalType": "uuid"}},
+    {"name": "premium", "type": {"type": "fixed", "name": "Money", "size": 8, "logicalType": "decimal", "precision": 12}},
+    {"name": "refund", "type": ["null", "Money"], "default": null},
+    {"name": "start", "type": ["null", {"type": "long", "logicalType": "timestamp-millis"}], "default": null},
+    {"name": "holder", "type": {"type": "record", "name": "Holder", "namespace": "org.people", "fields": [
+      {"name": "born", "type": {"type": "int", "logicalType": "date"}},
+      {"name": "kind", "type": {"type": "enum", "name": "Kind", "symbols": ["PERSON", "COMPANY"]}}]}},
+    {"name": "other", "type": {"type": "record", "name": "x.y.Other", "fields": [
+      {"name": "k", "type": "org.people.Kind"},
+      {"name": "tag", "type": {"type": "string", "logicalType": "acme-tag", "acme": true}}]}},
+    {"name": "plain", "type": {"type": "record", "name": "Plain", "namespace": "", "fields": [
+      {"name": "n", "type": {"type": "int"}}]}},
+    {"name": "ratios", "type": {"type": "map", "values": {"type": "bytes", "logicalType": "decimal", "precision": 5, "scale": 5}}}
+  ]
+}

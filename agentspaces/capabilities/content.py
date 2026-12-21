@@ -44,7 +44,9 @@ from typing import Callable
 
 from .. import cbor, wire
 from ..peer import lease_of, present
+from ..dueloop import DueLoop
 from ..space import duration_millis
+from ..timesource import SYSTEM
 
 TYPE = "aspace:cap/content-swarm"
 MANIFEST_TYPE = "ai.badmonkey.agentspaces.agent.content.Manifest#v1"
@@ -58,6 +60,16 @@ MAX_PIECE_SIZE = 4 * 1024 * 1024
 DEFAULT_PIECE_SIZE = 1024 * 1024
 MAX_HAVE_BYTES = 8 * 1024
 RANGE_UNIT = 64 * 1024
+#: The content swarm's periods (the event-driven content swarm, AS-110): a fetch without its manifest asks the holders
+#: again every MANIFEST_ASK_S; a running fetch reads the holdings again every HOLDINGS_READ_S; a holding whose count
+#: moved is rewritten no sooner than HOLDING_REWRITE_S after the last write unless the root completed or 32 pieces
+#: came; and every holding is renewed HOLDING_RENEW_S after it was written. Each is a deadline of ``Content.next_due``.
+MANIFEST_ASK_S = 2.0
+HOLDINGS_READ_S = 5.0
+HOLDING_REWRITE_S = 10.0
+HOLDING_RENEW_S = 50.0
+#: A deadline for a check that passes only strictly past its limit lies this far past it.
+_AFTER_S = 0.001
 
 PIECE_WANT, PIECE, HAVE, CANCEL, REJECT, MANIFEST_WANT, MANIFEST = 1, 2, 3, 4, 5, 6, 7
 REASON_NOT_HELD, REASON_OVER_BUDGET, REASON_POLICY, REASON_UNKNOWN_ROOT = 1, 2, 3, 4
@@ -496,7 +508,9 @@ class _Source:
 class Fetch:
     """One fetch: the scheduler of SRAD §3.4 in miniature (rarest first, a
     window of ranges per source, timeouts that halve it, endgame duplicates,
-    per-piece verification, strikes), driven from ``Content.tick``."""
+    per-piece verification, strikes), driven by the frames that answer it and,
+    for what time decides, by the content swarm's loop when ``next_due`` comes
+    (the event-driven content swarm, AS-110)."""
 
     MIN_TIMEOUT_S = 10.0
     MAX_WINDOW = 32
@@ -520,7 +534,7 @@ class Fetch:
         self.done = threading.Event()
         self.failure: str | None = None
         self.bytes_received = 0
-        self.started = time.monotonic()
+        self.started = self.content.monotonic()
         self.holdings_read_at = 0.0
         self.manifest_asked_at = 0.0
         self._lock = threading.RLock()
@@ -555,6 +569,29 @@ class Fetch:
             if not self.done.is_set():
                 self.failure = "cancelled"
                 self.done.set()
+        self.content.wake()  # the loop drops it and its deadlines
+
+    def next_due(self) -> float | None:
+        """When ``Content._drive`` next has work for this fetch, on the content swarm's monotonic clock, or None (the
+        event-driven content swarm, AS-110). Done: now, so the loop drops it. Before its manifest: the next ask of the
+        holders for it, every 2 s (a manifest record that lands in the content space is a change and wakes the loop).
+        Running: the first request that times out (strictly past its limit), the next read of the holdings (every 5 s,
+        so a new holder or a changed have is used), and the end of each dropped source's bench. Pieces arrive as frames
+        that drive the fetch on their own, so they need no deadline."""
+        with self._lock:
+            if self.done.is_set():
+                return self.content.monotonic()
+            if self.manifest is None:
+                return self.manifest_asked_at + MANIFEST_ASK_S
+            due = self.holdings_read_at + HOLDINGS_READ_S
+            for s, _i, _o, _l, sent in self.outstanding.values():
+                limit = max(self.MIN_TIMEOUT_S, 8 * s.srtt_ms / 1000 if s.srtt_ms > 0 else 0)
+                due = min(due, sent + limit + _AFTER_S)
+            now = self.content.monotonic()
+            for s in self.sources.values():
+                if now < s.dropped_until != float("inf"):
+                    due = min(due, s.dropped_until)
+            return due
 
     def _note(self, line: str) -> None:
         self.trace.append(line)
@@ -587,14 +624,14 @@ class Fetch:
         with self._lock:
             if self.done.is_set() or self.manifest is None:
                 return
-            now = time.monotonic()
+            now = self.content.monotonic()
             self._time_out(now)
-            if now - self.holdings_read_at >= 5.0:
+            if now - self.holdings_read_at >= HOLDINGS_READ_S:
                 self._refresh_sources()
             self._schedule()
 
     def _refresh_sources(self) -> None:
-        self.holdings_read_at = time.monotonic()
+        self.holdings_read_at = self.content.monotonic()
         pieces = int(self.manifest["pieces"])
         seen = set()
         for h in self.content.holdings(self.root):
@@ -656,7 +693,7 @@ class Fetch:
     def _schedule_once(self) -> None:
         if self.done.is_set() or self.manifest is None:
             return
-        now = time.monotonic()
+        now = self.content.monotonic()
         pieces = int(self.manifest["pieces"])
         availability = [0] * pieces
         for s in self.sources.values():
@@ -738,7 +775,7 @@ class Fetch:
             if s.peer != sender or index != msg.get("index") or offset != msg.get("offset"):
                 return
             s.in_flight = max(0, s.in_flight - 1)
-            rtt = (time.monotonic() - sent) * 1000
+            rtt = (self.content.monotonic() - sent) * 1000
             s.srtt_ms = rtt if s.srtt_ms < 0 else (s.srtt_ms * 7 + rtt) / 8
             s.timeouts = 0
             data = msg.get("bytes") or b""
@@ -773,7 +810,7 @@ class Fetch:
                     s.retry.insert(0, (index, offset, length))
                     break
             if msg.get("reason") in (REASON_OVER_BUDGET, REASON_POLICY):
-                s.dropped_until = time.monotonic() + self.DROP_S
+                s.dropped_until = self.content.monotonic() + self.DROP_S
                 self._note(f"source {s.peer[:10]} rejected ({msg.get('reason')}); dropped for a while")
             else:
                 s.have.discard(int(msg.get("index", -1)))
@@ -808,10 +845,11 @@ class Fetch:
 
     def _finish(self) -> None:
         self._note(f"complete: {len(self.verified)} pieces, {self.bytes_received} bytes in "
-                   f"{int((time.monotonic() - self.started) * 1000)} ms")
+                   f"{int((self.content.monotonic() - self.started) * 1000)} ms")
         self.outstanding.clear()
         self.done.set()
         self.content._on_complete(self)
+        self.content.wake()  # the loop drops it and its deadlines
 
 
 # ------------------------------------------------------------------ the capability
@@ -821,9 +859,27 @@ class Content:
 
     ``store`` is a ``MemoryStore`` or ``FileStore``; ``piece_size`` the
     publisher's default; ``max_sessions`` and ``max_window`` the scheduler's
-    bounds. ``run(interval)`` drives the ticks on a thread, or call ``tick``.
-    Attach to a peer (``peer.content = content``) and every ``Space`` over it
-    escalates a payload above ``escalate_above`` to an artifact.
+    bounds. Attach to a peer (``peer.content = content``) and every ``Space``
+    over it escalates a payload above ``escalate_above`` to an artifact.
+
+    Scheduling (the event-driven content swarm, AS-110, approved 2026-12-14):
+    the swarm drives itself, as Java's content swarm runs as its own due-work
+    participant on the group's node loop. It starts one loop (``loop``, an
+    ``agentspaces.dueloop.DueLoop``, thread ``content-due``) when it is made.
+    The loop runs only the due work (``run_due``) and sleeps on the peer's time
+    source until the next deadline (``next_due``): each fetch's request
+    timeouts, holdings re-read, manifest re-ask and source benches
+    (``Fetch.next_due``), each holding's rewrite and renewal, and the attached
+    tree exchange's deadlines (``Trees.next_due``). The tree exchange's due work
+    is this loop's alone; the PDT facade's loop does not tick the trees. A
+    change wakes it early: an entry of the content space (a new holding or
+    manifest), a fetch that starts or ends, a want or a manifest that arrives,
+    and the trees' fetches and holdings. There is no fixed interval and no
+    poll. It sleeps at most the backstop and counts a missed wake the backstop
+    finds; the process watchdog starts it again if its thread dies; ``close``
+    (or ``stop``) and the peer's close end it. ``tick`` is the direct run of
+    all the work at once, for a test. ``scheduled=False`` starts no loop, for a
+    test that drives every step by hand.
     """
 
     HOLDING_LEASE = "2m"
@@ -831,7 +887,8 @@ class Content:
 
     def __init__(self, pipes, space, store=None, *, piece_size: int = DEFAULT_PIECE_SIZE,
                  max_sessions: int = 16, max_window: int = 32, escalate_above: int = 4 * 1024 * 1024,
-                 may_serve: Callable[[str, dict], bool] | None = None, seed: int | None = None):
+                 may_serve: Callable[[str, dict], bool] | None = None, seed: int | None = None,
+                 scheduled: bool = True):
         self.pipes = pipes
         self.peer = pipes.peer
         self.space = space
@@ -848,8 +905,14 @@ class Content:
         self.manifest_entries: dict[str, str] = {}
         self._req = 0
         self._lock = threading.Lock()
-        self._running = False
-        self._thread = None
+        #: The event-driven content swarm (AS-110): whether ``close`` ran, the lock one run of the work holds (the
+        #: loop's and a direct ``tick``), the loop, and what ``close`` lets go of.
+        self.scheduled = scheduled
+        self._closed = False
+        self._run_lock = threading.RLock()
+        self.loop = DueLoop(self.peer, "content-due", f"content swarm of space {space.name}", self.run_due,
+                            self.next_due)
+        self._unhook: list[Callable[[], None]] = []
         self.bytes_served = 0
         self.wants_refused = 0
         self.pieces_struck = 0
@@ -859,6 +922,16 @@ class Content:
         pipes.on_capability(TYPE, self._on_frame)
         self.peer.content = self
         self.start()
+        signal = getattr(space, "on_change_signal", None)
+        if signal is not None:
+            self._unhook.append(signal(self.wake))  # a new holding or manifest, this peer's own included
+        steps = getattr(self.peer, "_wall_step_listeners", None)
+        if steps is not None:
+            on_step = lambda _step: self.wake()  # noqa: E731 - a wall step moves the holdings' leases
+            steps.append(on_step)
+            self._unhook.append(lambda: steps.remove(on_step))
+        if scheduled:
+            self.loop.start()
 
     # ---- wiring
 
@@ -868,32 +941,93 @@ class Content:
             if self.store.have(root):
                 self._refresh_holding(root, force=True)
 
-    def run(self, interval_s: float = 0.25) -> None:
-        if self._running:
-            return
-        self._running = True
+    # ---- scheduling (the event-driven content swarm, AS-110)
 
-        def loop():
-            # Until stopped or the peer's close; a peer between links is not closed, so the loop
-            # outlives a seed's blip (before v0.1.36 a lost socket ended it for good). Paced on
-            # the peer's time source at deadlines that do not drift with the tick's own cost.
-            from ..timesource import SYSTEM
-            source = getattr(self.peer, "time", SYSTEM)
-            due = source.monotonic()
-            while self._running and not getattr(self.peer, "_closed", False):
-                try:
-                    self.tick()
-                except Exception:
-                    pass
-                due = max(due + interval_s, source.monotonic())
-                source.sleep(max(0.0, due - source.monotonic()))
+    def monotonic(self) -> float:
+        """Seconds on the peer's time source's monotonic clock, which every period of the swarm is judged on and the
+        loop sleeps on, so a test on ``VirtualTime`` moves it by ``advance``."""
+        return getattr(self.peer, "time", SYSTEM).monotonic()
 
-        self._thread = threading.Thread(target=loop, name="content-tick", daemon=True)
-        self._thread.start()
+    def wake(self) -> None:
+        """Asks the loop to judge its deadlines again and run what is due; returns at once. Anything that changes what
+        ``next_due`` reads calls it."""
+        loop = getattr(self, "loop", None)
+        if loop is not None:
+            loop.wake()
+
+    def next_due(self) -> float | None:
+        """When the swarm next has work no wake covers, on ``monotonic()``, or None (the event-driven content swarm,
+        AS-110; the content swarm's own deadlines as Java's participant returns them): the earliest of each fetch's
+        (``Fetch.next_due``), each holding's (written at once when it has none; rewritten HOLDING_REWRITE_S after the
+        last write when its count moved; renewed HOLDING_RENEW_S after it was written), and the tree exchange's
+        (``Trees.next_due``), whose due work this loop owns."""
+        if self._closed:
+            return None
+        due = None
+
+        def earliest(at):
+            nonlocal due
+            if at is not None and (due is None or at < due):
+                due = at
+
+        for f in list(self.fetches.values()):
+            earliest(f.next_due())
+        for root, state in list(self.holder_state.items()):
+            if state.get("entry_id") is None:
+                earliest(self.monotonic())
+                continue
+            earliest(state["written_at"] + HOLDING_RENEW_S)
+            if state["count"] != len(self.store.have(root)):
+                earliest(state["written_at"] + HOLDING_REWRITE_S)
+        if self.trees is not None:
+            earliest(self.trees.next_due())
+        return due
+
+    def run_due(self) -> float | None:
+        """Runs only the work that is due now and returns the next deadline: each fetch whose deadline came (and each
+        finished one, dropped), each holding whose rewrite or renewal came, and the tree exchange's tick when one of its
+        deadlines came. An idle swarm is not touched. The loop calls it; a test on virtual time may call it."""
+        with self._run_lock:
+            if self._closed:
+                return None
+            now = self.monotonic()
+            for f in list(self.fetches.values()):
+                at = f.next_due()
+                if at is not None and at <= now:
+                    self._drive(f)
+            for root, state in list(self.holder_state.items()):
+                if (state.get("entry_id") is None or now - state["written_at"] >= HOLDING_RENEW_S
+                        or (state["count"] != len(self.store.have(root))
+                            and now - state["written_at"] >= HOLDING_REWRITE_S)):
+                    self._refresh_holding(root, force=False)
+            if self.trees is not None:
+                at = self.trees.next_due()
+                if at is not None and at <= now:
+                    self.trees.tick()
+            return self.next_due()
+
+    def ensure_loop(self) -> None:
+        """Starts the loop again if its thread died (the process watchdog's check of the peer, ``Peer._watch``);
+        counted in ``loop.restarts``."""
+        if self.scheduled and not self._closed:
+            self.loop.ensure_alive()
+
+    def close(self) -> None:
+        """Stops the loop, lets go of the change signals and flushes the store; ``tick`` and ``run_due`` do nothing
+        after it."""
+        self._closed = True
+        self.loop.stop()
+        for off in self._unhook:
+            try:
+                off()
+            except Exception:  # noqa: BLE001
+                pass
+        self._unhook.clear()
+        self.store.flush()
 
     def stop(self) -> None:
-        self._running = False
-        self.store.flush()
+        """The same as ``close``."""
+        self.close()
 
     def next_req(self) -> int:
         with self._lock:
@@ -1030,8 +1164,8 @@ class Content:
 
     @property
     def running(self) -> bool:
-        """Whether ``run`` drives the ticks on its thread."""
-        return self._running
+        """Whether the swarm's loop runs (it drives the fetches by itself)."""
+        return self.loop.alive()
 
     # ---- the card spill (SPEC §6.1a.5; AppCard origin and formats, 2026-11-09)
 
@@ -1049,7 +1183,7 @@ class Content:
         another caller brought; a fetch another caller began under a length the artifact does
         not have starts again under this one. A fetch that has not completed by ``timeout_s`` is cancelled,
         which frees its slot, and raises ``TimeoutError``; any other failure raises ``OSError``.
-        Without ``run`` the wait drives the fetch itself."""
+        Without a running loop (``scheduled=False``, or after ``close``) the wait drives the fetch itself."""
         f = self.fetch(root, expected_size=size)
         deadline = time.monotonic() + timeout_s
         while not f.done.is_set():
@@ -1060,7 +1194,7 @@ class Content:
                     if self.fetches.get(root) is f:
                         del self.fetches[root]
                 raise TimeoutError(f"no holder served {root} within {timeout_s} s")
-            if not self._running:
+            if not self.running:
                 self._drive(f)
             f.done.wait(min(remaining, 0.05))
         if f.wrong_size == size:
@@ -1099,6 +1233,7 @@ class Content:
             f = Fetch(self, root, expected_size)
             self.fetches[root] = f
         self._drive(f)
+        self.wake()  # a new fetch brings its deadlines
         return f
 
     def local(self, root: str) -> bytes | None:
@@ -1119,8 +1254,8 @@ class Content:
         if f.manifest is None:
             m = self.manifest_of(f.root)
             if m is None:
-                now = time.monotonic()
-                if now - f.manifest_asked_at >= 2.0:
+                now = self.monotonic()
+                if now - f.manifest_asked_at >= MANIFEST_ASK_S:
                     f.manifest_asked_at = now
                     for h in self.holdings(f.root):
                         if h["holder"] != self.self_id:
@@ -1150,12 +1285,18 @@ class Content:
             self.fetches.pop(f.root, None)
 
     def tick(self) -> None:
-        for f in list(self.fetches.values()):
-            self._drive(f)
-        for root in list(self.holder_state):
-            self._refresh_holding(root, force=False)
-        if self.trees is not None:
-            self.trees.tick()
+        """Runs all of the swarm's work now, due or not: every fetch, every holding, and the tree exchange's tick. No
+        application calls it (the loop runs the due work by itself); it stays as the direct run, for a test that drives
+        the swarm by hand on a pinned clock or virtual time."""
+        with self._run_lock:
+            if self._closed:
+                return
+            for f in list(self.fetches.values()):
+                self._drive(f)
+            for root in list(self.holder_state):
+                self._refresh_holding(root, force=False)
+            if self.trees is not None:
+                self.trees.tick()
 
     # ---- holdings
 
@@ -1167,17 +1308,17 @@ class Content:
         if not have:
             return
         state = self.holder_state.setdefault(root, {"count": -1, "written_at": 0.0, "entry_id": None})
-        now = time.monotonic()
+        now = self.monotonic()
         complete = len(have) >= int(m["pieces"])
         changed = state["count"] != len(have)
-        due = force or state["entry_id"] is None or (changed and (complete or now - state["written_at"] >= 10
+        due = force or state["entry_id"] is None or (changed and (complete or now - state["written_at"] >= HOLDING_REWRITE_S
                                                                     or len(have) - state["count"] >= 32))
         if due:
             via = [self.peer.seed_peer] if self.peer.relay_for(self.self_id) is not None else None
             h = holding(root, self.self_id, have, int(m["pieces"]), via)
             state["entry_id"] = self._write(HOLDING_TYPE, h, self.HOLDING_LEASE, holding_tags(h))
             state.update(count=len(have), written_at=now)
-        elif now - state["written_at"] >= 50 and state["entry_id"]:
+        elif now - state["written_at"] >= HOLDING_RENEW_S and state["entry_id"]:
             try:
                 self.peer.renew_entry(self.space.name, state["entry_id"], 120_000, None)
                 state["written_at"] = now
@@ -1202,6 +1343,10 @@ class Content:
         if not isinstance(msg, dict):
             return
         t = msg.get("t")
+        # A want, a manifest or a refusal changes what the loop judges, or asks this holder to serve: each wakes it
+        # (the event-driven content swarm, AS-110). A PIECE drives its fetch here and needs no wake.
+        if t in (8, 10, 12, PIECE_WANT, MANIFEST_WANT, MANIFEST, REJECT):
+            self.wake()
         if t in (8, 9, 10, 11, 12) or (t == REJECT and msg.get("index") == -1):
             if self.trees is not None:
                 self.trees.on_frame(sender, msg)

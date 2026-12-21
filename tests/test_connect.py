@@ -23,17 +23,20 @@ agentspaces-connect-core's ``PythonConnectorClientTest``."""
 import json
 import pathlib
 import threading
+from decimal import Decimal
 
 from agentspaces import cbor
 from agentspaces.capabilities import connect
 from agentspaces.capabilities.connect import (AssetChange, AssetInvocation, AssetInvocationResult, DataQuery,
-                                              DataQueryClient, DataResult, asset_cards, canonical_hash, invoke_ops,
-                                              peer_of)
+                                              DataQueryClient, DataResult, Item, Page, SchemaRef, asset_cards,
+                                              canonical_hash, canonical_json, invoke_ops, peer_of, schema_digest,
+                                              verify_bundle)
 from agentspaces.identity import instant_iso
 from agentspaces.space import Space, Template, WRITTEN, from_payload, to_payload
 from fleet import fleet, until
 
 GOLDEN = json.loads((pathlib.Path(__file__).parent / "golden.json").read_text())
+ORDER_REF = SchemaRef("https://example.com/schemas/Order", "1", "sha256:" + "ab" * 32)
 GROUP = "zPyConnect"
 INVOCATION_ID = "6f1d2c3b-4a59-4e8f-9b7a-0c1d2e3f4a5b"
 ROWS = [{"id": "1", "region": "eu", "amount": "120.00"}, {"id": "2", "region": "us", "amount": "80.00"},
@@ -54,8 +57,8 @@ class SimulatedConnector:
     answers a repeat from its remembered result, writes the result, and
     completes the take."""
 
-    def __init__(self, peer, asset="orders", rows=ROWS, ops=("reserve",), name="py-connector"):
-        self.peer, self.asset, self.rows, self.name = peer, asset, rows, name
+    def __init__(self, peer, asset="orders", rows=ROWS, ops=("reserve",), name="py-connector", typed=False):
+        self.peer, self.asset, self.rows, self.name, self.typed = peer, asset, rows, name, typed
         self.space = Space(peer, connect.DEFAULT_DATA_SPACE, agent_name=name)
         self.executed = self.invoked = self.repeated = self.refused = 0
         self.reserved: list[str] = []          # the invocation ids the target ran under
@@ -68,7 +71,12 @@ class SimulatedConnector:
                      "costHints": cbor.canonical_map({"rows": str(len(rows))}),
                      "access": cbor.canonical_map({"mode": "read-only,invoke", "query": connect.DATA_QUERY_CAPABILITY,
                                                    "invoke": connect.ASSET_INVOKE_CAPABILITY,
-                                                   connect.INVOKE_OPS: ",".join(ops)})}
+                                                   connect.INVOKE_OPS: ",".join(ops),
+                                                   # a typed card declares the schema its answers name, or a
+                                                   # reader's default check refuses them as not-declared
+                                                   **({connect.RESULTS: connect.ITEMS,
+                                                       "conformsTo": f"{ORDER_REF.iri}@{ORDER_REF.version}#"
+                                                                     f"{ORDER_REF.digest}"} if typed else {})})}
         peer.publish_ad(connect.ASSET_CARD_TYPE, self.card)
         self.space.watch(Template(DataQuery, where={"asset": asset}), self._on_query)
         self._running = True
@@ -87,6 +95,15 @@ class SimulatedConnector:
         limit = int(query.parameters.get("limit", len(self.rows)))
         matched = [row for row in self.rows
                    if all(row.get(k) == v for k, v in query.parameters.items() if k != "limit")][:limit]
+        if self.typed and connect.ITEMS in query.accepts:
+            # a typed answer: values keep their types, no text rows (SPEC §6.1a)
+            items = [Item(row["id"], "r1", "2026-12-14T00:00:00Z", False,
+                          {"id": row["id"], "region": row["region"], "amount": Decimal(row["amount"])})
+                     for row in matched]
+            self.space.write(DataResult(query.queryHash, self.asset, [], None, self.name, ORDER_REF, items,
+                                        Page(matched[-1]["id"] if matched else "", False, len(matched))),
+                             lease="5m")
+            return
         self.space.write(DataResult(query.queryHash, self.asset, matched, None, self.name), lease="5m")
 
     def _serve_invocations(self):
@@ -176,7 +193,102 @@ def test_the_connector_entries_encode_as_java_does_and_readers_drop_unknown_fiel
     assert from_payload(AssetInvocation, later).v == connect.ASSET_INVOKE_VERSION
     assert to_payload(from_payload(AssetInvocation, later)) == decoded
     result = cbor.loads(bytes.fromhex(GOLDEN["asset_invocation_result_cbor"]))
-    assert from_payload(AssetInvocationResult, {**result, "schema": "x"}).result == {"reserved": "2"}
+    assert from_payload(AssetInvocationResult, {**result, "later": "x"}).result == {"reserved": "2"}
+
+
+# ----------------------------------------------- typed results (SPEC §6.1a)
+
+AT = "2026-12-14T09:30:00Z"
+REF = SchemaRef("https://example.com/schemas/Order", "1",
+                "sha256:9f2c1e0d8b7a6f5e4d3c2b1a0f9e8d7c6b5a49382716f5e4d3c2b1a0f9e8d7c6")
+
+
+def test_the_typed_records_encode_as_java_does():
+    """SPEC §6.1a: accepts moves the hash only when it names a
+    form, and the typed records are byte-identical to Java's."""
+    parameters = {"region": "eu", "limit": "10"}
+    assert canonical_hash("orders", parameters, []) == GOLDEN["data_query_canonical_hash"]
+    typed_hash = canonical_hash("orders", parameters, ["items"])
+    assert typed_hash == GOLDEN["data_query_accepts_canonical_hash"]
+    assert canonical_hash("orders", parameters, [" items", "items", ""]) == typed_hash
+    assert _hex(DataQuery(typed_hash, "orders", parameters, "zPeer/analyst", ["items"])) \
+        == GOLDEN["data_query_accepts_cbor"]
+    first = {"id": "1", "region": "eu", "amount": Decimal("120.00"), "placed": "2026-12-01", "qty": 2, "paid": True,
+             "weight": 0.5, "ship": {"geo": {"type": "Point", "coordinates": [4.85, 45.75]}, "city": "Lyon"},
+             "tags": ["rush", "gift"], "dropped": None}
+    third = {"id": "3", "region": "eu", "amount": "45.50", "placed": "2026-12-03", "qty": 5, "paid": False,
+             "label": {"size": 1234, "root": "zQmLabel", "name": "label.pdf", "mime": "application/pdf"}}
+    typed = DataResult(typed_hash, "orders", [], None, "pg-connector", REF,
+                       [Item("1", "r7", AT, False, first), Item("3", "r2", AT, False, third)], Page("3", True, 42), AT, "")
+    assert _hex(typed) == GOLDEN["data_result_items_cbor"]
+    assert _hex(AssetChange("orders", "3", {"id": "3"}, "pg-connector", REF, Item("3", "r3", AT, True, {}),
+                            connect.DELETE)) == GOLDEN["asset_change_item_cbor"]
+    assert _hex(AssetInvocationResult(INVOCATION_ID, "orders", "update", True, {"rev": "r8"}, None, REF,
+                                      Item("1", "r8", AT, False, {"id": "1", "qty": 3}))) \
+        == GOLDEN["asset_invocation_result_item_cbor"]
+    # Java's bytes read back into the typed records, values keeping their types.
+    back = from_payload(DataResult, cbor.loads(bytes.fromhex(GOLDEN["data_result_items_cbor"])))
+    assert back.typed and back.schema == REF and back.page == Page("3", True, 42) and back.asOf == AT
+    assert back.items[0].value["qty"] == 2 and back.items[0].value["paid"] is True
+    assert back.items[0].value["amount"] == "120.00" and back.items[0].value["weight"] == 0.5
+    assert back.items[1].value["label"]["size"] == 1234
+    assert _hex(back) == GOLDEN["data_result_items_cbor"]
+
+
+def test_the_previous_release_bytes_read_into_the_new_records_and_text_stays_text():
+    """The 0.7.0 bytes of each record (no new fields) decode with the new fields empty."""
+    v070 = {"queryHash": "h", "asset": "orders", "rows": [{"id": "1"}], "error": None, "servedBy": "pg"}
+    old = from_payload(DataResult, v070)
+    assert old.rows == [{"id": "1"}] and not old.typed and old.items == [] and old.errorCode == ""
+    assert from_payload(DataQuery, {"queryHash": "h", "asset": "a", "parameters": {}, "requester": "r"}).accepts == []
+    change = from_payload(AssetChange, {"asset": "a", "key": "k", "row": {}, "servedBy": "s"})
+    assert change.item is None and change.op == ""
+    # the text-row vectors, re-encoded with the new fields at their defaults
+    assert _hex(DataResult(GOLDEN["data_query_canonical_hash"], "orders",
+                           [{"id": "1", "region": "eu", "amount": "120.00"}, {"id": "3", "region": "eu",
+                                                                              "amount": "45.50"}],
+                           None, "pg-connector")) == GOLDEN["data_result_cbor"]
+
+
+def test_the_data_card_digest_is_canonical_json_as_java_computes_it():
+    schema = json.loads(GOLDEN["data_card_schema_json"])
+    assert canonical_json(schema) == GOLDEN["data_card_canonical_json"]
+    assert schema_digest(schema) == GOLDEN["data_card_digest"]
+    assert canonical_json([1.0, 1e21, 1e-7, 0.000001, -0.5, 123.456]) == "[1,1e+21,1e-7,0.000001,-0.5,123.456]"
+    card = {"access": {"kind": "schema", "digest": GOLDEN["data_card_digest"]}}
+    bundle = json.dumps({"renderings": {"application/schema+json": {"text": GOLDEN["data_card_canonical_json"]}}})
+    assert verify_bundle(card, bundle.encode()) == schema
+    tampered = json.dumps({"renderings": {"application/schema+json": {"text": "{\"type\":\"string\"}"}}})
+    try:
+        verify_bundle(card, tampered.encode())
+        raise AssertionError("a tampered bundle verified")
+    except ValueError:
+        pass
+
+
+def test_typed_items_are_asked_for_only_through_a_card_that_lists_them():
+    typed_peer, text_peer, agent_peer = fleet(GROUP + "-typed", 3)
+    typed = SimulatedConnector(typed_peer, typed=True)
+    text = SimulatedConnector(text_peer, asset="shipments", rows=[{"id": "s1", "region": "eu"}])
+    try:
+        assert until(2.0, lambda: asset_cards(agent_peer, "orders") and asset_cards(agent_peer, "shipments"))
+        (orders,) = asset_cards(agent_peer, "orders")
+        (shipments,) = asset_cards(agent_peer, "shipments")
+        assert connect.answers_items(orders) and not connect.answers_items(shipments)
+        client = DataQueryClient(agent_peer, "analyst")
+        fetched = client.items(orders, {"region": "eu"}, timeout="5s")
+        assert fetched is not None and fetched.result.typed and fetched.result.rows == []
+        assert [i.key for i in fetched.items()] == ["1", "3"]
+        assert fetched.values()[0]["amount"] == "120.00" and fetched.result.schema == ORDER_REF
+        # a card without results: text rows, read the same way
+        plain = client.items(shipments, {"region": "eu"}, timeout="5s")
+        assert plain is not None and not plain.result.typed and plain.values() == [{"id": "s1", "region": "eu"}]
+        # the typed and the text forms of one query never share a result
+        rows = client.fetch("orders", {"region": "eu"}, timeout="5s")
+        assert rows is not None and not rows.from_cache and _ids(rows.result) == ["1", "3"]
+    finally:
+        typed.close()
+        text.close()
 
 
 # -------------------------------------------------------------- the cards

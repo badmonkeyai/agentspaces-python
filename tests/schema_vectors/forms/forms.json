@@ -1,0 +1,67 @@
+{
+  "written" : "by agentspaces-connect-schemas' SchemaForms (Java) for srad/a2ui-remix.md §6.8; do not edit by hand",
+  "vectors" : [ {
+    "file" : "claim.malli.edn",
+    "form" : "application/edn;profile=malli",
+    "digest" : "sha256:bb08e1811c945d10b8444a993d3786f13383da222773d46bb3d14217306337ec",
+    "canonical" : "[:map {:closed true} [:claimId [:and :string [:re \"^C-[0-9]+$\"]]] [:amount [:string {:json-schema/format \"decimal\"}]] [:reported {:optional true} [:string {:json-schema/format \"date\"}]] [:qty {:optional true} [:int {:max 10 :min 0}]] [:score {:optional true} number?] [:status {:optional true} [:enum \"Intake\" \"Closed\"]] [:tags {:optional true} [:vector {:max 5 :min 1} [:string {:min 1}]]] [:note {:optional true} [:maybe :string]]]",
+    "jsonSchema" : "{\"additionalProperties\":false,\"properties\":{\"amount\":{\"format\":\"decimal\",\"type\":\"string\"},\"claimId\":{\"pattern\":\"^C-[0-9]+$\",\"type\":\"string\"},\"note\":{\"type\":[\"string\",\"null\"]},\"qty\":{\"maximum\":10,\"minimum\":0,\"type\":\"integer\"},\"reported\":{\"format\":\"date\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"status\":{\"enum\":[\"Intake\",\"Closed\"]},\"tags\":{\"items\":{\"minLength\":1,\"type\":\"string\"},\"maxItems\":5,\"minItems\":1,\"type\":\"array\"}},\"required\":[\"claimId\",\"amount\"],\"type\":\"object\"}",
+    "pythonAndTypeScript" : true
+  }, {
+    "file" : "values.edn",
+    "form" : "application/edn;profile=malli",
+    "digest" : "sha256:4f29c2d89aef78d89e92793f2c86958c4d90204d0e9399c6f7dd791dd6c95cf3",
+    "canonical" : "{\"b\" 2 #{1 2 3} :set :a 1 :f 1.5M :g 1e+21 :h 1.0 :i 100 :j -0.5 :k \"tab\\there \\\"q\\\" \\u0001\" :l (1 2) :m #inst \"2026-12-14T00:00:00Z\" \\x \\c nil nil sym ns/sym}",
+    "jsonSchema" : null,
+    "pythonAndTypeScript" : true
+  }, {
+    "file" : "order.avsc",
+    "form" : "application/vnd.apache.avro+json",
+    "digest" : "sha256:341771c05dd8b350747d6c442e3a9537e202435064c8548acfeaaa0eb72e1926",
+    "canonical" : "{\"name\":\"com.example.Order\",\"type\":\"record\",\"fields\":[{\"name\":\"id\",\"type\":\"string\"},{\"name\":\"placed\",\"type\":{\"type\":\"int\",\"logicalType\":\"date\"}},{\"name\":\"amount\",\"type\":{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":9,\"scale\":2}},{\"name\":\"status\",\"type\":{\"name\":\"com.example.Status\",\"type\":\"enum\",\"symbols\":[\"OPEN\",\"CLOSED\"]}},{\"name\":\"lines\",\"type\":{\"type\":\"array\",\"items\":{\"name\":\"com.example.Line\",\"type\":\"record\",\"fields\":[{\"name\":\"sku\",\"type\":\"string\"},{\"name\":\"qty\",\"type\":\"int\"}]}}},{\"name\":\"note\",\"type\":[\"null\",\"string\"]},{\"name\":\"attrs\",\"type\":{\"type\":\"map\",\"values\":\"long\"}},{\"name\":\"hash\",\"type\":{\"name\":\"com.example.Hash\",\"type\":\"fixed\",\"size\":16}}]}",
+    "jsonSchema" : "{\"properties\":{\"amount\":{\"format\":\"decimal\",\"type\":\"string\",\"x-precision\":9,\"x-scale\":2},\"attrs\":{\"type\":\"object\"},\"hash\":{\"contentEncoding\":\"base64\"},\"id\":{\"type\":\"string\"},\"lines\":{\"items\":{\"properties\":{\"qty\":{\"type\":\"integer\"},\"sku\":{\"type\":\"string\"}},\"required\":[\"sku\",\"qty\"],\"type\":\"object\"},\"type\":\"array\"},\"note\":{\"type\":\"string\"},\"placed\":{\"format\":\"date\",\"type\":\"string\"},\"status\":{\"enum\":[\"OPEN\",\"CLOSED\"]}},\"required\":[\"id\",\"placed\",\"amount\",\"status\",\"lines\",\"attrs\",\"hash\"],\"title\":\"Order\",\"type\":\"object\"}",
+    "pythonAndTypeScript" : true
+  }, {
+    "file" : "policy.avsc",
+    "form" : "application/vnd.apache.avro+json",
+    "digest" : "sha256:6baf60468cb973018e464f40c6bc413a9cb11da5de58f8675ba78a0b8f28aa52",
+    "canonical" : "{\"name\":\"org.acme.Policy\",\"type\":\"record\",\"fields\":[{\"name\":\"id\",\"type\":{\"type\":\"string\",\"logicalType\":\"uuid\"}},{\"name\":\"premium\",\"type\":{\"name\":\"org.acme.Money\",\"type\":\"fixed\",\"size\":8,\"logicalType\":\"decimal\",\"precision\":12,\"scale\":0}},{\"name\":\"refund\",\"type\":[\"null\",\"org.acme.Money\"]},{\"name\":\"start\",\"type\":[\"null\",{\"type\":\"long\",\"logicalType\":\"timestamp-millis\"}]},{\"name\":\"holder\",\"type\":{\"name\":\"org.people.Holder\",\"type\":\"record\",\"fields\":[{\"name\":\"born\",\"type\":{\"type\":\"int\",\"logicalType\":\"date\"}},{\"name\":\"kind\",\"type\":{\"name\":\"org.people.Kind\",\"type\":\"enum\",\"symbols\":[\"PERSON\",\"COMPANY\"]}}]}},{\"name\":\"other\",\"type\":{\"name\":\"x.y.Other\",\"type\":\"record\",\"fields\":[{\"name\":\"k\",\"type\":\"org.people.Kind\"},{\"name\":\"tag\",\"type\":{\"type\":\"string\",\"logicalType\":\"acme-tag\"}}]}},{\"name\":\"plain\",\"type\":{\"name\":\"Plain\",\"type\":\"record\",\"fields\":[{\"name\":\"n\",\"type\":\"int\"}]}},{\"name\":\"ratios\",\"type\":{\"type\":\"map\",\"values\":{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":5,\"scale\":5}}}]}",
+    "jsonSchema" : "{\"properties\":{\"holder\":{\"properties\":{\"born\":{\"format\":\"date\",\"type\":\"string\"},\"kind\":{\"enum\":[\"PERSON\",\"COMPANY\"]}},\"required\":[\"born\",\"kind\"],\"type\":\"object\"},\"id\":{\"format\":\"uuid\",\"type\":\"string\"},\"other\":{\"properties\":{\"k\":{\"enum\":[\"PERSON\",\"COMPANY\"]},\"tag\":{\"type\":\"string\"}},\"required\":[\"k\",\"tag\"],\"type\":\"object\"},\"plain\":{\"properties\":{\"n\":{\"type\":\"integer\"}},\"required\":[\"n\"],\"type\":\"object\"},\"premium\":{\"format\":\"decimal\",\"type\":\"string\",\"x-precision\":12,\"x-scale\":0},\"ratios\":{\"type\":\"object\"},\"refund\":{\"format\":\"decimal\",\"type\":\"string\",\"x-precision\":12,\"x-scale\":0},\"start\":{\"format\":\"date-time\",\"type\":\"string\"}},\"required\":[\"id\",\"premium\",\"holder\",\"other\",\"plain\",\"ratios\"],\"title\":\"Policy\",\"type\":\"object\"}",
+    "pythonAndTypeScript" : true
+  }, {
+    "file" : "order.iceberg.json",
+    "form" : "application/vnd.apache.iceberg.schema+json",
+    "digest" : "sha256:b33e5c8a90dba0dc5543093354972135f653056cad728a96da961eff2045ca19",
+    "canonical" : "{\"fields\":[{\"id\":1,\"name\":\"id\",\"required\":true,\"type\":\"long\"},{\"doc\":\"day placed\",\"id\":2,\"name\":\"placed\",\"required\":false,\"type\":\"date\"},{\"id\":3,\"name\":\"amount\",\"required\":true,\"type\":\"decimal(9, 2)\"},{\"id\":4,\"name\":\"tags\",\"required\":false,\"type\":{\"element\":\"string\",\"element-id\":5,\"element-required\":false,\"type\":\"list\"}},{\"id\":6,\"name\":\"at\",\"required\":true,\"type\":\"timestamptz\"}],\"identifier-field-ids\":[1],\"schema-id\":1,\"type\":\"struct\"}",
+    "jsonSchema" : "{\"properties\":{\"amount\":{\"format\":\"decimal\",\"type\":\"string\",\"x-precision\":9,\"x-scale\":2},\"at\":{\"format\":\"date-time\",\"type\":\"string\"},\"id\":{\"type\":\"integer\"},\"placed\":{\"format\":\"date\",\"type\":\"string\"},\"tags\":{\"items\":{\"type\":[\"string\",\"null\"]},\"type\":\"array\"}},\"required\":[\"id\",\"amount\",\"at\"],\"type\":\"object\"}",
+    "pythonAndTypeScript" : true
+  }, {
+    "file" : "orders.csvm.json",
+    "form" : "application/csvm+json",
+    "digest" : "sha256:36c18392a7d7662c4f1881ba710de64038124b5be8e0cf24ca80dec5436b794e",
+    "canonical" : "{\"@context\":[\"http://www.w3.org/ns/csvw\",{\"@language\":\"en\"}],\"tableSchema\":{\"columns\":[{\"datatype\":\"integer\",\"name\":\"id\",\"required\":true,\"titles\":[\"Order id\",\"id\"]},{\"datatype\":{\"base\":\"date\",\"format\":\"yyyy-MM-dd\"},\"name\":\"placed\"},{\"datatype\":{\"base\":\"decimal\",\"minimum\":0},\"name\":\"amount\"},{\"datatype\":{\"base\":\"string\",\"format\":\"^(?:OPEN|CLOSED)$\"},\"name\":\"status\"},{\"datatype\":\"string\",\"name\":\"row\",\"virtual\":true}],\"primaryKey\":\"id\"},\"url\":\"orders.csv\"}",
+    "jsonSchema" : "{\"properties\":{\"amount\":{\"format\":\"decimal\",\"type\":\"string\"},\"id\":{\"type\":\"integer\"},\"placed\":{\"format\":\"date\",\"type\":\"string\"},\"status\":{\"enum\":[\"OPEN\",\"CLOSED\"]}},\"required\":[\"id\"],\"type\":\"object\"}",
+    "pythonAndTypeScript" : true
+  }, {
+    "file" : "claim.schema.json",
+    "form" : "application/schema+json",
+    "digest" : "sha256:c5031bf147b8a816d0258db0d307b8be2611d23969102cc8905b033dc6e7b161",
+    "canonical" : "{\"$id\":\"urn:example:schema:Claim\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"description\":\"An insurance claim.\",\"properties\":{\"amount\":{\"format\":\"decimal\",\"type\":\"string\",\"x-precision\":12,\"x-scale\":2},\"claimId\":{\"minLength\":3,\"pattern\":\"^C-[0-9]+$\",\"type\":\"string\"},\"note\":{\"type\":[\"string\",\"null\"]},\"open\":{\"type\":\"boolean\"},\"qty\":{\"maximum\":10,\"minimum\":0,\"type\":\"integer\"},\"reported\":{\"format\":\"date\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"status\":{\"enum\":[\"Intake\",\"Closed\"]},\"updated\":{\"format\":\"date-time\",\"type\":\"string\"}},\"required\":[\"claimId\",\"amount\",\"reported\"],\"title\":\"Claim\",\"type\":\"object\"}",
+    "jsonSchema" : "{\"$id\":\"urn:example:schema:Claim\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"description\":\"An insurance claim.\",\"properties\":{\"amount\":{\"format\":\"decimal\",\"type\":\"string\",\"x-precision\":12,\"x-scale\":2},\"claimId\":{\"minLength\":3,\"pattern\":\"^C-[0-9]+$\",\"type\":\"string\"},\"note\":{\"type\":[\"string\",\"null\"]},\"open\":{\"type\":\"boolean\"},\"qty\":{\"maximum\":10,\"minimum\":0,\"type\":\"integer\"},\"reported\":{\"format\":\"date\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"status\":{\"enum\":[\"Intake\",\"Closed\"]},\"updated\":{\"format\":\"date-time\",\"type\":\"string\"}},\"required\":[\"claimId\",\"amount\",\"reported\"],\"title\":\"Claim\",\"type\":\"object\"}",
+    "pythonAndTypeScript" : true
+  }, {
+    "file" : "order.parquet.txt",
+    "form" : "application/vnd.apache.parquet.schema",
+    "digest" : "sha256:9653fab863095e88b7ef4385d1b7e028cdcc7cdaa055083b9a7a1ba186be9565",
+    "canonical" : "message Order {\n  required int64 id;\n  optional int32 placed (DATE);\n  required fixed_len_byte_array(8) amount (DECIMAL(9,2));\n  repeated binary tag (STRING);\n  optional group lines (LIST) {\n    repeated group list {\n      optional group element {\n        required binary sku (STRING);\n        required int32 qty;\n      }\n    }\n  }\n  optional int96 legacy_ts;\n  required int64 at (TIMESTAMP(MILLIS,true));\n}\n",
+    "jsonSchema" : "{\"properties\":{\"amount\":{\"format\":\"decimal\",\"type\":\"string\",\"x-precision\":9,\"x-scale\":2},\"at\":{\"format\":\"date-time\",\"type\":\"string\"},\"id\":{\"type\":\"integer\"},\"legacy_ts\":{\"format\":\"date-time\",\"type\":\"string\"},\"lines\":{\"items\":{\"properties\":{\"qty\":{\"type\":\"integer\"},\"sku\":{\"type\":\"string\"}},\"required\":[\"sku\",\"qty\"],\"type\":[\"object\",\"null\"]},\"type\":\"array\"},\"placed\":{\"format\":\"date\",\"type\":\"string\"},\"tag\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}},\"required\":[\"id\",\"amount\",\"at\"],\"title\":\"Order\",\"type\":\"object\"}",
+    "pythonAndTypeScript" : false
+  }, {
+    "file" : "claim.ttl",
+    "form" : "text/turtle",
+    "digest" : "sha256:c543f808910f9a49670b91764cc7e039a773b497688625bd1e3e3869d1e78571",
+    "canonical" : "<http://example.org/ns#Claim> <http://example.org/ns#note> \"two\\nlines\" .\n<http://example.org/ns#Claim> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Class> .\n<http://example.org/ns#Claim> <http://www.w3.org/2000/01/rdf-schema#label> \"Claim\"@en .\n<http://example.org/ns#Claim> <http://www.w3.org/2000/01/rdf-schema#label> \"Schadensfall\"@de .\n<http://example.org/shapes/ClaimShape-id> <http://example.org/ns#code> \"CA\\t\" .\n<http://example.org/shapes/ClaimShape-id> <http://example.org/ns#open> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n<http://example.org/shapes/ClaimShape-id> <http://example.org/ns#rank> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://example.org/shapes/ClaimShape-id> <http://example.org/ns#weight> \"2.5e0\"^^<http://www.w3.org/2001/XMLSchema#double> .\n<http://example.org/shapes/ClaimShape-id> <http://www.w3.org/ns/shacl#datatype> <http://www.w3.org/2001/XMLSchema#string> .\n<http://example.org/shapes/ClaimShape-id> <http://www.w3.org/ns/shacl#maxCount> \"1.0\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<http://example.org/shapes/ClaimShape-id> <http://www.w3.org/ns/shacl#minCount> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://example.org/shapes/ClaimShape-id> <http://www.w3.org/ns/shacl#path> <http://example.org/ns#id> .\n<http://example.org/shapes/ClaimShape> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/shacl#NodeShape> .\n<http://example.org/shapes/ClaimShape> <http://www.w3.org/ns/shacl#property> <http://example.org/shapes/ClaimShape-id> .\n<http://example.org/shapes/ClaimShape> <http://www.w3.org/ns/shacl#targetClass> <http://example.org/ns#Claim> .\n",
+    "jsonSchema" : null,
+    "pythonAndTypeScript" : false
+  } ]
+}

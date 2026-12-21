@@ -107,7 +107,14 @@ The [documents](docs/README.md) add the rest: joining by GroupID, bootstrap and 
 - A pure-Python peer that speaks the AgentSpaces wire protocol, checked against the shared golden vectors.
 - Decorators for every verb the Python binder runs, and certified agents with keys of their own.
 - The capability clients: vote, aggregate, semantic discovery, remote actions, the ordered log, and the content swarm.
-- Persistent values, a reader for databases on refs, and content stores.
+- Typed query results with data cards and schema cards: resolve and verify a schema by query, choose one with `accepts`,
+  and serve typed assets with their schema cards ([Typed results and schema cards](docs/typed-results-and-schema-cards.md)).
+- Persistent values, a reader for databases on refs, and content stores. The persistent-values facade and the
+  content swarm schedule themselves on their own deadlines, so there is no tick to call and no `run()`.
+- A caught-up signal per space (SPEC §7.3): `space.await_caught_up("30s")`, `on_caught_up(fn)` and `replica_status()`
+  tell a program when its replica holds what the group holds, before it acts on what it does not find. A seed whose
+  card says it is still catching up the space does not count; the peer advertises its own standing the same way
+  (`Peer(..., caught_up_standing=False)` turns that off).
 - Python 3.11 or newer; one dependency, `cryptography`; dials `tcp` and `tls`.
 
 ## Add it to your build

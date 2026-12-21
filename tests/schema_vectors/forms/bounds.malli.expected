@@ -1,0 +1,1 @@
+[:map [:n [number? {:min 1.0, :max 2.5}]] [:i {:optional true} [:int {:min 0, :max 10}]] [:w {:optional true} [number? {:min 0, :max 100.0}]] [:e {:optional true} [:enum 1.0 2 "x"]] [:c {:optional true} [:= 3.0]] [:big {:optional true} [number? {:max 1.0e10}]] [:tags {:optional true} [:vector {:min 1} [:string {:max 8}]]]]

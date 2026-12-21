@@ -206,10 +206,10 @@ in flight keeps polling across the gap. `close()` by the owner is final.
   `@OnEstimate` does; `settle="0s"` fires on the first estimate. Every round counts toward a settle rule once the epoch was
   heard, so an epoch that went quiet still settles. An estimate unchanged for
   30 s is no longer shared until a share moves it, and one unchanged for an
-  hour is forgotten, as in Java. The content swarm's and the PDT
-  ticks still run every 250 ms while started. A lost socket ends no loop: the
-  sweep, the binder's takes, the aggregate's rounds and those ticks run until
-  `close()`.
+  hour is forgotten, as in Java. The PDT facade and the content swarm
+  each run their own loop on their deadlines and wake on a change, with no
+  interval. A lost socket ends no loop: the sweep, the binder's takes, the
+  aggregate's rounds and those two loops run until `close()`.
 - **Two clocks.** Stamps and leases another peer reads use wall time; every
   local period uses monotonic time. A wall step moves the subscriptions' leases
   with it, and a forward step past 30 s (a suspend) makes the peer introduce

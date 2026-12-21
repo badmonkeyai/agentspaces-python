@@ -211,6 +211,11 @@ class OrderedLog:
                     peer.await_fold(min(self.pull_interval_seconds, attempt - time.monotonic()))
                     decided = peer._claim_of(entry_id)
                     if decided and int(decided.get("epoch", 0)) >= epoch:
+                        # the log named the holder of this generation: no displaced completion at it is
+                        # evidence for the second rule of SPEC §7.4 (Java's logDecidedEpochs)
+                        noted = getattr(peer, "note_log_decided", None)
+                        if noted is not None:
+                            noted(entry_id, int(decided["epoch"]))
                         if (decided.get("holder") == holder and int(decided["epoch"]) == epoch
                                 and not (peer.states.get(entry_id) or {}).get("completed")):
                             return entry_id

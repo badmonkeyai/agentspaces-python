@@ -310,6 +310,26 @@ class PushReceiver:
                         self.counts["nodesDropped"] += len(a.held)
                         del s.assemblies[root]
 
+    def next_due(self) -> int | None:
+        """When this receiver next has time-based work, in its clock's epoch milliseconds, or None (the event-driven
+        PDT, AS-110; Java's ``PushReceiver.nextExpiryMillis`` and ``readyAt``): the end of the grace of each announced
+        root still incomplete (its follower then fetches what the bundles left missing), and the instant ``expire``
+        drops each held root (strictly past ``ORPHAN_GRACES`` graces). A bundle that arrives is news, not a deadline:
+        the facade wakes on it."""
+        with self._lock:
+            now = self.clock()
+            due = None
+            for s in self.streams.values():
+                for a in s.assemblies.values():
+                    anchored = a.anchored >= 0
+                    since = a.anchored if anchored else a.created
+                    limit = a.grace * ORPHAN_GRACES if anchored else self.grace_ms * ORPHAN_GRACES
+                    at = since + limit + 1
+                    if anchored and not a.complete and not a.late and a.anchored + a.grace > now:
+                        at = min(at, a.anchored + a.grace)  # past it, the next check marks the root late
+                    due = at if due is None else min(due, at)
+            return due
+
     def stats(self) -> dict:
         with self._lock:
             return dict(self.counts)

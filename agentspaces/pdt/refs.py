@@ -31,10 +31,34 @@ whole (``WHOLE_HEAD``) unless a merge function is registered for the name.
 When the walks share no version and every walk ends at first versions within
 the bound, the empty value is the base (HLC round five, 2026-11-08, decision
 E16); past the walk bound or without the base the later head wins whole
-(``NO_COMMON_BASE``)."""
+(``NO_COMMON_BASE``).
+
+Scheduling (the event-driven PDT, AS-110, approved 2026-12-14): the facade drives
+itself, and an application calls nothing to keep a ref alive. As Java's
+``Pdt.joinLoop`` joins the group's node loop as one due-work participant
+(``runtime.onDueWall("pdt", ...)``) whose ``runDue`` runs only the work that is
+due and returns the next deadline, a ``Pdt`` starts one loop (``agentspaces.dueloop.DueLoop``) that
+runs ``Pdt.run_due`` and sleeps on the peer's time source until the earliest
+deadline of ``Pdt.next_due``: the refs' (``Ref.next_due``, as Java's
+``Refs.nextDueMillis``: an own head's renewal at half its lease or a failed renewal's retry, a superseded own
+head's cancel after the grace, a failed fetch's retry, a watched head's lapse),
+and the push receiver's (``PushReceiver.next_due``: a push's grace, a held root's
+expiry). The tree exchange's deadlines (``Trees.next_due``: fetch timeouts,
+holdings, the advertisement) belong to the content swarm's loop
+(``Content.next_due``), as Java's content swarm is its own participant, so one
+loop ticks the trees. A change to the ref space wakes it early (``Space.on_change_signal``,
+Java's ``refSpace.onChangeSignal(registration::wake)``), and so do a fetch that
+starts or ends, a push bundle, a swap, a new watcher, a read that lets go of a ref
+the loop passed over, and a wall step. There is no fixed interval and no poll; the
+loop sleeps at most the backstop (BACKSTOP_S), and a backstop run that finds work
+no wake announced counts a missed wake. The process watchdog starts the loop again
+if its thread dies, and ``close`` stops it. ``Pdt.tick`` survives only as the
+direct run, all the work at once, as Java's ``tick()`` does: for a test on a
+pinned clock or virtual time."""
 
 from __future__ import annotations
 
+import logging
 import random
 import threading
 import time
@@ -43,7 +67,9 @@ from typing import Callable
 
 from .. import cbor, wire
 from ..peer import lease_of, present
+from ..dueloop import BACKSTOP_S, CHANGE_GAP, DueLoop
 from ..space import Space, duration_millis
+from ..timesource import SYSTEM
 from . import cids, nodes, push
 from . import push as _push
 from .ancestry import ANCESTRY_ATTR, ancestry_cid
@@ -98,6 +124,11 @@ FOLLOW_FULL, FOLLOW_LAZY = "full", "lazy"
 EMPTY_BASE = ""
 
 LATER_HLC, WHOLE_HEAD, NO_COMMON_BASE, MERGE_FUNCTION_FAILED = "LATER_HLC", "WHOLE_HEAD", "NO_COMMON_BASE", "MERGE_FUNCTION_FAILED"
+
+LOG = logging.getLogger(__name__)
+#: The loop's backstop and change gap (``agentspaces.dueloop``), named here as well for the PDT tests.
+BACKSTOP_S = BACKSTOP_S
+CHANGE_GAP = CHANGE_GAP
 
 
 # ------------------------------------------------------------------ the record
@@ -428,8 +459,48 @@ _KINDS = {
 
 # ------------------------------------------------------------------ the handle
 
+class _RefLock:
+    """A ref's lock: a reentrant lock that wakes the facade's loop when a read lets it go after the loop passed the ref
+    over (``passed_over``), so the work the loop skipped runs then rather than at a poll (the event-driven PDT, AS-110).
+    ``_depth`` is changed only by the thread that holds the lock."""
+
+    def __init__(self, on_free: Callable[[], None]):
+        self._lock = threading.RLock()
+        self._depth = 0
+        self.passed_over = False
+        self._on_free = on_free
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if not self._lock.acquire(blocking, timeout):
+            return False
+        self._depth += 1
+        return True
+
+    def release(self) -> None:
+        self._depth -= 1
+        wake = self._depth == 0 and self.passed_over
+        if wake:
+            self.passed_over = False
+        self._lock.release()
+        if wake:
+            self._on_free()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
 class Ref:
-    """The handle of one named ref over a ``Pdt``."""
+    """The handle of one named ref over a ``Pdt``.
+
+    Scheduling (the event-driven PDT, AS-110; Java's ``Refs.tick`` and ``Refs.nextDueMillis``): a ref has no thread
+    and no tick of its own to call. The facade's loop asks it ``next_due`` and runs its share of the work (``tick``)
+    only when that comes: at once for a change to the ref space it has not looked at, a finished fetch, or a read that
+    let it go; else at its earliest deadline, an own head's renewal at half its lease or a failed renewal's retry, a superseded own head's cancel
+    after the grace, a failed fetch's retry, or a watched head's lapse. A ref with none of these does no work at all."""
 
     def __init__(self, pdt: "Pdt", name: str, kind: str, mode: str):
         if kind not in KINDS:
@@ -446,8 +517,9 @@ class Ref:
         self.fetching: dict = {}
         self.retries: dict[str, list] = {}
         #: The head entries this peer wrote, by entry id: {"root", "base", "renewed_at" (peer ms), "lease",
-        #: "superseded_at" (peer ms or None), "displaced", "vg" (the vg node it pinned, or None)}; a revert within
-        #: the grace gives one root two entries.
+        #: "superseded_at" (peer ms or None), "displaced", "vg" (the vg node it pinned, or None), "waiting" (past its
+        #: grace, it waits for a version it supersedes to go first), "retry_at" (peer ms: a failed renewal's retry, or
+        #: None)}; a revert within the grace gives one root two entries.
         self.own: dict[str, dict] = {}
         self.last_heads: list[Head] = []
         #: The last heads a read found loaded, which a read answers while every live version is still loading.
@@ -483,7 +555,21 @@ class Ref:
         self.claims: dict[str, tuple[str, str]] = {}
         #: vg nodes whose fetch failed: [failures, monotonic time the next ask is due] (swarm retries).
         self.chain_misses: dict[str, list] = {}
-        self._lock = threading.RLock()
+        self._lock = _RefLock(self._wake)
+        #: The event-driven PDT (AS-110): the facade's count of ref-space changes this ref last ran its share of the
+        #: work at (-1: never), the earliest lease end of its live heads as the last look found them (peer ms; None
+        #: with none), and how often the facade's loop ran its share (``tick``) because it was due.
+        self._seen_changes = -1
+        self._live_expiry: int | None = None
+        self.runs = 0
+
+    def _wake(self) -> None:
+        wake = getattr(self.pdt, "wake", None)  # a bare facade (a test's) has no loop
+        if wake is not None:
+            wake()
+
+    def _monotonic(self) -> float:
+        return getattr(self.pdt.peer, "time", SYSTEM).monotonic()
 
     # ---- reading
 
@@ -522,6 +608,7 @@ class Ref:
         space_id = space._space_id()
         now = peer._now_ms()
         live, ids = [], set()
+        expiry = None
         for entry_id, dto in list(peer.states.items()):
             record = dto.get("record") or {}
             # a completed entry, or one its issuer cancelled (P2-X-05), is no head
@@ -535,6 +622,7 @@ class Ref:
             if expires_at <= now:
                 continue
             ids.add(entry_id)
+            expiry = expires_at if expiry is None else min(expiry, expires_at)
             raw = peer.payload_of(dto)
             if raw is None:
                 continue
@@ -549,6 +637,7 @@ class Ref:
             live.append(head)
         self.ignored.intersection_update(ids)
         self.late = {note for note in self.late if note[0] in ids}
+        self._live_expiry = expiry
         return live
 
     def _version_of(self, entry_id: str, record: dict, value: dict, expires_at: int, now: int) -> Head:
@@ -705,7 +794,7 @@ class Ref:
         if running is not None and not running.done.is_set():
             return running
         retry = self.retries.get(h.root)
-        if retry is not None and time.monotonic() < retry[1]:
+        if retry is not None and self._monotonic() < retry[1]:
             return None
         issuer = h.issuer.split("/", 1)[0]
         prefer = [issuer]
@@ -719,8 +808,9 @@ class Ref:
 
     def _settle_fetches(self) -> None:
         """Forgets finished fetches; a failed one schedules the next after a backoff that doubles with each failure,
-        with a random spread, so the members that missed one root do not all ask again together."""
-        now = time.monotonic()
+        with a random spread, so the members that missed one root do not all ask again together. The backoff is on the
+        peer's time source, so the facade's loop sleeps until it ends (``next_due``)."""
+        now = self._monotonic()
         for root, f in list(self.fetching.items()):
             if not f.done.is_set():
                 continue
@@ -923,7 +1013,7 @@ class Ref:
         if data is not None or reader.sources is None:
             return data
         miss = self.chain_misses.get(cid)
-        if miss is not None and time.monotonic() < miss[1]:
+        if miss is not None and self._monotonic() < miss[1]:
             return None
         if reader.failed:
             self._chain_missed(cid)
@@ -943,7 +1033,7 @@ class Ref:
         miss = self.chain_misses.setdefault(cid, [0, 0.0])
         miss[0] += 1
         wait = min(max(RETRY_BASE_S, self.pdt.load_timeout * UNLOADABLE_BACKOFF), RETRY_BASE_S * 2 ** (miss[0] - 1))
-        miss[1] = time.monotonic() + wait + random.uniform(0, wait / 2)
+        miss[1] = self._monotonic() + wait + random.uniform(0, wait / 2)
         while len(self.chain_misses) > CHAIN_MISSES_KEPT:
             del self.chain_misses[next(iter(self.chain_misses))]
 
@@ -1058,7 +1148,8 @@ class Ref:
             elif own["root"] in superseded and own["superseded_at"] is None:
                 own["superseded_at"] = now
         self.own[entry_id] = {"root": root, "base": tuple(base), "renewed_at": now, "lease": self.pdt.head_lease_ms,
-                              "superseded_at": None, "displaced": False, "vg": vg}
+                              "superseded_at": None, "displaced": False, "vg": vg, "waiting": False,
+                              "retry_at": None}
         if inline is None:
             self.pdt.trees.hold(root)
         else:
@@ -1066,6 +1157,9 @@ class Ref:
         if taken_id is not None:
             self.pdt.peer.complete_entry(self.pdt.space.name, taken_id, agent=self.pdt.space.agent)
         self.pdt.swaps += 1
+        # the head's write woke the loop before the own entries above were marked: wake it again, so the grace of
+        # each version this one superseded and the new head's renewal are deadlines at once
+        self._wake()
         return new_value
 
     def _write_ancestry(self, root: str, base: list[str]) -> str | None:
@@ -1131,8 +1225,10 @@ class Ref:
     # ---- watching and history
 
     def watch(self, listener: Callable) -> Callable:
-        """Calls ``listener(value)`` on the tick after a new head arrives and loads (PD-R-07)."""
+        """Calls ``listener(value)`` on the facade's loop after a new head arrives and loads (PD-R-07); with no
+        ``tick()`` call."""
         self.watchers.append(listener)
+        self._wake()  # the heads may already have moved past what a watcher was last told
         return lambda: self.watchers.remove(listener)
 
     def on_conflict(self, listener: Callable) -> Callable:
@@ -1167,11 +1263,84 @@ class Ref:
         raise nodes.NodeUnavailable(root, [], f"version {root} of {self.name} is not held")
 
     def tick(self) -> None:
-        """The ref's share of the facade's tick. A read holds the ref while it waits, up to a load timeout for each
-        fetch a merge starts, so every step here passes the ref over while a read holds it and a later tick does the
-        work, as Java's tick never waits on a read: before 2026-12-12 the retry step waited for the lock, and a read
-        that waited out its fetches stalled the whole facade tick, the tree fetches' own ticks included, for as long
-        (example 33, core gate 3: the timed-out chain fetches stayed under way, treeFetchesActive 8)."""
+        """The ref's share of the facade's work, which the facade's loop runs when ``next_due`` says the ref is due
+        (and ``Pdt.tick`` runs at once, for a test or a caller that drives it by hand). A read holds the ref while it
+        waits, up to a load timeout for each fetch a merge starts, so every step here passes the ref over while a read
+        holds it, and the read's release wakes the loop to do the work then (``_RefLock``), as Java's tick never waits
+        on a read: before 2026-12-12 the retry step waited for the lock, and a read that waited out its fetches stalled
+        the whole facade tick, the tree fetches' own ticks included, for as long (example 33, core gate 3: the
+        timed-out chain fetches stayed under way, treeFetchesActive 8)."""
+        changes = getattr(self.pdt, "space_changes", 0)
+        self._lock.passed_over = False
+        self._tick_steps()
+        if not self._lock.passed_over:
+            self._seen_changes = changes  # this ref has looked at every change up to here
+
+    def _try_lock(self) -> bool:
+        """Takes the ref's lock unless a read holds it; a ref passed over is due again once the read lets it go."""
+        if self._lock.acquire(blocking=False):
+            return True
+        self._lock.passed_over = True
+        if self._lock.acquire(blocking=False):  # the read let go between the two looks, before it could see the flag
+            self._lock.passed_over = False
+            return True
+        return False
+
+    def next_due(self, mono: float, wall_ms: int) -> float | None:
+        """When this ref next has work, on the peer's monotonic clock, or None when nothing but a change wakes it (the
+        event-driven PDT, AS-110; Java's ``Refs.nextDueMillis`` for one ref). ``mono`` and ``wall_ms`` are now on the
+        peer's two clocks; a deadline stated in wall milliseconds (a grace, a renewal, a lapse) is read on the monotonic
+        clock from now (EL-C-04).
+
+        Due now: a change to the ref space this ref has not looked at (the change signal, ``Pdt.space_changes``), a
+        fetch of a head's root that ended and waits to be settled, and a ref a read passed over once the read let it
+        go. A ref a read still holds is not due: the read's release wakes the loop.
+
+        Due later, at the earliest of: each own head's renewal at half its lease, or a failed renewal's retry (Java's renewalRetryAt) when later; each superseded own head's cancel,
+        the grace after it was superseded (one that waits for a version it supersedes to go first adds no deadline: that
+        version's cancel is a change); each failed fetch's retry at the end of its backoff; and, while the ref has
+        watchers, the lapse of its first live head, which changes the heads they are told of. A fetch under way is the
+        trees' deadline (``Trees.next_due``) and its end wakes the loop; a push's grace is the receiver's."""
+        lock = self._lock
+        if lock.passed_over:
+            if not lock.acquire(blocking=False):
+                return None  # a read holds the ref: its release wakes the loop
+            lock.passed_over = False
+            lock.release()
+            return mono
+        if self._seen_changes != getattr(self.pdt, "space_changes", 0):
+            return mono
+        for f in list(self.fetching.values()):
+            if f.done.is_set():
+                return mono
+        due = None
+
+        def earliest(at):
+            nonlocal due
+            if due is None or at < due:
+                due = at
+
+        def wall(at_ms: int) -> float:
+            return mono + (at_ms - wall_ms) / 1000
+
+        for own in list(self.own.values()):
+            if own["superseded_at"] is not None:
+                if not own.get("waiting"):
+                    earliest(wall(own["superseded_at"] + CANCEL_GRACE_MS))
+            else:
+                # the renewal at half the lease, or a failed renewal's retry when that is later (Java's
+                # max(lastRenewMillis + halfLife, renewalRetryAt))
+                retry_at = own.get("retry_at")
+                renew_at = own["renewed_at"] + own["lease"] // 2
+                earliest(wall(renew_at if retry_at is None else max(renew_at, retry_at)))
+        for root, retry in list(self.retries.items()):
+            if root not in self.fetching:
+                earliest(retry[1])
+        if self.watchers and self._live_expiry is not None:
+            earliest(wall(self._live_expiry))
+        return due
+
+    def _tick_steps(self) -> None:
         if self.pdt.follow != FOLLOW_LAZY:
             self._follow()
         if self.pdt.follow != FOLLOW_LAZY and (self.fetching or self.retries):
@@ -1179,7 +1348,7 @@ class Ref:
         if self.own:
             self._tend_own()
         if self.watchers:
-            if not self._lock.acquire(blocking=False):
+            if not self._try_lock():
                 return
             try:
                 self._deliver()
@@ -1206,18 +1375,23 @@ class Ref:
         superseded, as Java's ``Refs.tick`` does (PDT 2 phase 7, P2-X-05). An own head is superseded while it lies
         below the lowest common base of the held heads (``_cancellable``), or once an own entry for the same root
         displaced it and none of its bases is live; it stays while a fork still walks through it, so a lagging
-        reader finds a base, and its grace starts again when it stops being superseded."""
+        reader finds a base, and its grace starts again when it stops being superseded. A renewal that fails is tried
+        again on its own deadline (``retry_at``, Java's ``renewalRetryAt``) until the lease lapses; only then is the
+        head dropped."""
         peer, space = self.pdt.peer, self.pdt.space
         now = peer._now_ms()
-        if not self._lock.acquire(blocking=False):
-            return  # a read holds the ref: the next tick tends the own heads, well within the grace and the half lease
+        if not self._try_lock():
+            return  # a read holds the ref: its release wakes the loop, well within the grace and the half lease
         try:
             live = self._live_entries()
             cancellable = self._cancellable(live)
         finally:
             self._lock.release()
         live_roots = {h.root for h in live}
-        for entry_id, own in list(self.own.items()):
+        # oldest first, so an own chain goes in one tick: a version cancelled here is no longer live for the next
+        seqs = {h.entry_id: h.seq for h in live}
+        gone: set[str] = set()
+        for entry_id, own in sorted(self.own.items(), key=lambda item: seqs.get(item[0], float("inf"))):
             dto = peer.states.get(entry_id)
             if dto is None or not present(dto):
                 self.own.pop(entry_id, None)  # completed by a take, withdrawn, or gone
@@ -1225,26 +1399,42 @@ class Ref:
             superseded = own["root"] in cancellable or (own["displaced"] and live_roots.isdisjoint(own["base"]))
             if superseded and own["superseded_at"] is None:
                 own["superseded_at"] = now
+                own["waiting"] = False
             elif not superseded:
                 own["superseded_at"] = None
+                own["waiting"] = False
             if own["superseded_at"] is not None:
-                if now - own["superseded_at"] >= CANCEL_GRACE_MS:
+                # after the grace, and once no version it supersedes is live, whoever owns it (Java's
+                # Refs.supersedesLive): cancelled first, it would make that version a head again on every peer
+                waiting = now - own["superseded_at"] >= CANCEL_GRACE_MS and _supersedes_live(entry_id, own, live, gone)
+                own["waiting"] = waiting  # past its grace, it waits for a change, not a deadline (``next_due``)
+                if now - own["superseded_at"] >= CANCEL_GRACE_MS and not waiting:
                     try:
                         peer.cancel_entry(space.name, entry_id, agent=space.agent)
                     except ValueError:
                         pass  # the entry lapsed or was consumed meanwhile
                     self.own.pop(entry_id, None)
+                    gone.add(entry_id)
                     if own["vg"] is not None:
                         self.store.unpin(own["vg"])
                     if not any(o["root"] == own["root"] for o in self.own.values()):
                         self.store.unpin(own["root"])
                 continue
-            if now - own["renewed_at"] >= own["lease"] // 2:
+            half = own["lease"] // 2
+            retry_at = own.get("retry_at")
+            if now - own["renewed_at"] >= half and (retry_at is None or now >= retry_at):
                 try:
                     peer.renew_entry(space.name, entry_id, own["lease"], agent=space.agent)
                     own["renewed_at"] = now
-                except Exception:
-                    self.own.pop(entry_id, None)
+                except Exception:  # noqa: BLE001
+                    if _lapsed_here(peer, entry_id, now):
+                        # Java's LeaseExpiredException: the entry is gone, cancelled, completed or past its lease here,
+                        # so no renewal can bring it back; the head is no longer this writer's to keep
+                        self.own.pop(entry_id, None)
+                    else:
+                        # a refused renewal (a link down, a warrant judged later) is retried on its own deadline, as
+                        # Java's Refs.renewalRetryAt: a quarter of the half-life, at most RETRY_BASE_S, at least 1 ms
+                        own["retry_at"] = now + _renewal_retry_ms(half)
 
     def _cancellable(self, live: list[Head]) -> set[str]:
         """The roots a writer may cancel, as Java's ``Refs.cancellable``: the strict ancestors of the lowest common
@@ -1281,8 +1471,8 @@ class Ref:
         folds = count() if callable(count) else None
         if folds is not None and folds == self._follow_folds and not self._follow_waiting:
             return
-        if not self._lock.acquire(blocking=False):
-            return  # a read holds the ref, and may wait its load timeout: the next tick looks, and the trees tick on
+        if not self._try_lock():
+            return  # a read holds the ref, and may wait its load timeout: its release wakes the loop, the trees run on
         try:
             self._follow_folds = folds
             live = self._live_entries()
@@ -1342,14 +1532,16 @@ class Ref:
         """Swarm retries (ROBUSTNESS.md §10.3 E1): a live head whose fetch failed is fetched again from the tick once
         its backoff ends, with no read needed; the nodes stored before stay, so the fetch asks only for the rest. A read
         that holds the ref settles and starts its own fetches, so the tick passes the ref over meanwhile."""
-        if not self._lock.acquire(blocking=False):
+        if not self._try_lock():
             return
         try:
             self._settle_fetches()
             live = self._live_entries()
-            roots = {h.root for h in live}
-            self.retries = {r: v for r, v in self.retries.items() if r in roots}
-            now = time.monotonic()
+            # a retry is kept only for a live head it could still fetch: one whose root arrived another way (inline, a
+            # push) or whose every head is ignored would otherwise stay due for ever (``next_due``)
+            roots = {h.root for h in live if h.entry_id not in self.ignored}
+            self.retries = {r: v for r, v in self.retries.items() if r in roots and not self.held(r)}
+            now = self._monotonic()
             for h in live:
                 retry = self.retries.get(h.root)
                 if (retry is not None and now >= retry[1] and h.entry_id not in self.ignored and h.root not in self.fetching
@@ -1434,14 +1626,27 @@ class Pdt:
     ordinary signed, leased entries). ``keys`` (epoch to 32-byte content key)
     turns on ``group-key`` sealing of ``NODES`` answers; ``sealing`` is what the
     heads carry. ``follow`` is ``"full"`` (fetch the delta when a head arrives)
-    or ``"lazy"`` (load on access); ``mode`` maps ref names to ``"linear"``."""
+    or ``"lazy"`` (load on access); ``mode`` maps ref names to ``"linear"``.
+
+    Scheduling (the event-driven PDT, AS-110; Java's ``Pdt.joinLoop`` and
+    ``runDue``): the facade starts its own loop (``loop``, an ``agentspaces.dueloop.DueLoop``) when it
+    is made, and no application calls ``tick``. The loop runs only the work that
+    is due (``run_due``), sleeps on the peer's time source until the next
+    deadline (``next_due``), and wakes early when the ref space changes; it
+    sleeps at most the backstop, counts a missed wake the backstop finds, is
+    started again by the process watchdog if its thread dies, and ends on
+    ``close`` or the peer's close. ``tick`` is the direct run of all the work at
+    once, for a test on a pinned clock or ``VirtualTime``; ``run`` is kept for
+    older callers and only makes sure the loop runs. ``scheduled=False`` starts
+    no loop, as a Java facade that never joined a node loop: for a test that
+    drives every step by hand with ``tick`` and must not race a loop."""
 
     def __init__(self, content, space: Space, store: NodeStore | None = None, *, trees: Trees | None = None,
                  keys: dict[int, bytes] | None = None, write_epoch: int = 0, sealing: str = SEALING_NONE,
                  inline_delta: int = INLINE_DELTA_BYTES, head_lease="10m", load_timeout: float = 10.0,
                  follow: str = FOLLOW_FULL, mode: dict | None = None, take_lease="30s", take_timeout="15s",
                  take_retries: int = 3, take_settle: float = 0.6, advertise: bool = True, seed: int | None = None,
-                 push: bool = False):
+                 push: bool = False, scheduled: bool = True):
         self.content = content
         self.space = space
         self.peer = space.peer
@@ -1471,6 +1676,14 @@ class Pdt:
                      if push and follow == FOLLOW_FULL else None)
         self._running = False
         self._thread = None
+        #: The event-driven PDT (AS-110): the ref-space changes signalled so far, whether ``close`` ran, the lock one
+        #: run of the work holds (the loop's and a direct ``tick``), the loop, and what ``close`` lets go of.
+        self.space_changes = 0
+        self.scheduled = scheduled
+        self._closed = False
+        self._run_lock = threading.RLock()
+        self.loop = DueLoop(self.peer, "pdt-due", f"PDT of space {space.name}", self.run_due, self.next_due)
+        self._unhook: list[Callable[[], None]] = []
         self.payloads_read = 0
         self.chain_nodes_read = 0
         self.chain_nodes_missed = 0
@@ -1481,6 +1694,21 @@ class Pdt:
         # PDT 2 phase 2: ask for the heads written before this facade started, as the TypeScript facade
         # pulls each ref space it opens (HLC round six, R11); the peer re-pulls the space on a reconnect
         self.peer.pull_space(space.name)
+        # The event-driven PDT (AS-110): the facade's loop starts now and wakes on a change to the ref space (Java's
+        # ``refSpace.onChangeSignal(registration::wake)``), on the trees' fetches and holdings, and on a wall step,
+        # which moves every deadline stated in wall time.
+        signal = getattr(space, "on_change_signal", None)
+        if signal is not None:
+            self._unhook.append(signal(self._on_space_change))
+        self.trees.listeners.append(self.wake)
+        self._unhook.append(lambda: self.trees.listeners.remove(self.wake))
+        steps = getattr(self.peer, "_wall_step_listeners", None)
+        if steps is not None:
+            on_step = lambda _step: self.wake()  # noqa: E731
+            steps.append(on_step)
+            self._unhook.append(lambda: steps.remove(on_step))
+        if scheduled:
+            self.loop.start()
 
     # ---- escalated space payloads (group E)
 
@@ -1529,7 +1757,12 @@ class Pdt:
             if self.push is not None:
                 stream_id = _push.stream(self.space.name, name)
                 self.push.follow(stream_id)
-                self.peer.on_stream(stream_id, lambda _sender, _item, payload: self.push.on_bundle(stream_id, payload))
+
+                def on_bundle(_sender, _item, payload, stream_id=stream_id):
+                    self.push.on_bundle(stream_id, payload)
+                    self.wake()  # the bundle may complete a root a head waits for
+                self.peer.on_stream(stream_id, on_bundle)
+            self.wake()  # a new ref has looked at nothing yet
         elif ref.kind.name != kind:
             raise ValueError(f"ref {name} is a {ref.kind.name}, asked for as a {kind}")
         return ref
@@ -1568,41 +1801,117 @@ class Pdt:
 
     # ---- driving
 
-    def tick(self) -> None:
-        self.trees.tick()
+    #
+    # The facade schedules itself (the event-driven PDT, AS-110; Java's ``Pdt.joinLoop`` and ``runDue``): its loop
+    # (``agentspaces.dueloop.DueLoop``) runs ``run_due`` when the earliest deadline of ``next_due`` comes, when the ref space changes, when
+    # a fetch starts or ends, when a push bundle arrives, when a read lets go of a ref the loop passed over, or when a
+    # swap or a new watcher asks; else it sleeps on the peer's time source, at most BACKSTOP_S. The tree exchange's due
+    # work is not the facade's: the content swarm's loop owns it (``Content.next_due``), as Java's content swarm runs as
+    # its own participant, so the trees are ticked by one loop, never two. ``tick`` is only the direct run: all the work
+    # at once, the trees' included, for a test on virtual time or a caller that wants it now.
+
+    def monotonic(self) -> float:
+        """Seconds on the peer's time source's monotonic clock, which the loop sleeps on."""
+        return getattr(self.peer, "time", SYSTEM).monotonic()
+
+    def wake(self) -> None:
+        """Asks the loop to judge its deadlines again and run what is due, at once; returns at once (Java's
+        ``Registration.wake``). Anything that changes what ``next_due`` reads calls it."""
+        loop = getattr(self, "loop", None)
+        if loop is not None:
+            loop.wake()
+
+    def _on_space_change(self) -> None:
+        self.space_changes += 1  # every ref is due once until it has looked (``Ref.next_due``)
+        self.wake()
+
+    def next_due(self) -> float | None:
+        """When the facade next has work no wake covers, on ``monotonic()``, or None (the event-driven PDT, AS-110;
+        Java's ``Refs.nextDueMillis`` with the facade's own deadlines, as ``Pdt.runDue`` returns them): the earliest of
+        the push receiver's (``PushReceiver.next_due``: a push's grace, a held root's expiry) and each ref's
+        (``Ref.next_due``: a change not yet looked at, a finished fetch, renewals and their retries, cancel graces, fetch
+        retries, a watched head's lapse). The trees' deadlines are the content swarm's loop's (``Content.next_due``)."""
+        if self._closed:
+            return None
+        mono, wall = self.monotonic(), self.peer._now_ms()
+        due = None
+
+        def earliest(at):
+            nonlocal due
+            if at is not None and (due is None or at < due):
+                due = at
+
         if self.push is not None:
-            self.push.expire()
+            at = self.push.next_due()
+            earliest(None if at is None else mono + (at - wall) / 1000)
         for ref in list(self.refs.values()):
-            try:
-                ref.tick()
-            except Exception:
-                pass
+            earliest(ref.next_due(mono, wall))
+        return due
 
-    def run(self, interval_s: float = 0.25) -> None:
-        if self._running:
-            return
-        self._running = True
+    def run_due(self) -> float | None:
+        """Runs only the work that is due now and returns the next deadline, as Java's ``Pdt.runDue``: the push
+        receiver's expiry when one of its deadlines passed, and the share of each ref that is due (``Ref.next_due``), or
+        that waits for a push whose grace just ended. An idle ref is not touched, and the trees are the content swarm's
+        loop's. The facade's loop calls it; a test on virtual time may call it after moving the clock."""
+        with self._run_lock:
+            if self._closed:
+                return None
+            mono, wall = self.monotonic(), self.peer._now_ms()
+            push_due = False
+            if self.push is not None:
+                at = self.push.next_due()
+                if at is not None and at <= wall:
+                    self.push.expire()
+                    push_due = True
+            for ref in list(self.refs.values()):
+                at = ref.next_due(mono, wall)
+                if (at is not None and at <= mono) or (push_due and ref._follow_waiting):
+                    ref.runs += 1
+                    try:
+                        ref.tick()
+                    except Exception:  # noqa: BLE001 - one ref's fault never stops the others
+                        LOG.exception("PDT: the work of ref %s failed", ref.name)
+            return self.next_due()
 
-        def loop():
-            # Until stopped or the peer's close; a peer between links is not closed, so the loop
-            # outlives a seed's blip (before v0.1.36 a lost socket ended it for good). Paced on
-            # the peer's time source at deadlines that do not drift with the tick's own cost.
-            from ..timesource import SYSTEM
-            source = getattr(self.peer, "time", SYSTEM)
-            due = source.monotonic()
-            while self._running and not getattr(self.peer, "_closed", False):
+    def tick(self) -> None:
+        """Runs all of the facade's work now, due or not: the trees' tick (which the content swarm's loop owns, run
+        here too so a test that drives by hand reaches it), the push expiry, and every ref's share. It is no longer
+        something an application calls (the facade's loop runs the due work by itself); it stays as the direct run,
+        Java's ``tick()``, for a test that drives the facade by hand on a pinned clock or virtual time."""
+        with self._run_lock:
+            if self._closed:
+                return
+            self.trees.tick()
+            if self.push is not None:
+                self.push.expire()
+            for ref in list(self.refs.values()):
                 try:
-                    self.tick()
-                except Exception:
+                    ref.tick()
+                except Exception:  # noqa: BLE001
                     pass
-                due = max(due + interval_s, source.monotonic())
-                source.sleep(max(0.0, due - source.monotonic()))
 
-        self._thread = threading.Thread(target=loop, name="pdt-tick", daemon=True)
-        self._thread.start()
+    def ensure_loop(self) -> None:
+        """Starts the loop again if its thread died (the process watchdog's check of the peer, ``Peer._watch``, as it
+        starts the sweep and the anti-entropy rounds again); counted in ``loop.restarts``."""
+        if self.scheduled and not self._closed:
+            self.loop.ensure_alive()
+
+    def run(self, interval_s: float | None = None) -> None:
+        """Kept for callers written before the facade scheduled itself: the loop already runs, so this only makes sure
+        it does. ``interval_s`` is ignored; there is no fixed interval."""
+        self.ensure_loop()
 
     def close(self) -> None:
+        """Stops the loop and lets go of the change signals; ``tick`` and ``run_due`` do nothing after it."""
+        self._closed = True
         self._running = False
+        self.loop.stop()
+        for off in self._unhook:
+            try:
+                off()
+            except Exception:  # noqa: BLE001
+                pass
+        self._unhook.clear()
 
     def stats(self) -> dict:
         out = {"refs": len(self.refs), "heads": sum(len(r.last_heads) for r in self.refs.values()),
@@ -1619,3 +1928,28 @@ class Pdt:
         out.update(self.store.stats())
         return out
 
+
+def _renewal_retry_ms(half_ms: int) -> int:
+    """When a refused renewal of an own head is tried again, in milliseconds after it failed: Java's
+    ``Refs.renewalRetryAt``, ``max(1, min(RETRY_BASE_MILLIS, halfLife / 4))``, a fixed wait with no backoff, bounded
+    for short leases too. It is tried again on that deadline for as long as the entry stays renewable; it gives up only
+    when the lease has lapsed (``_lapsed_here``)."""
+    return max(1, min(int(RETRY_BASE_S * 1000), half_ms // 4))
+
+
+def _lapsed_here(peer, entry_id: str, now_ms: int) -> bool:
+    """Whether a renewal failed because the entry can no longer be renewed here, the cases Java's ``EntryHandle.renew``
+    raises ``LeaseExpiredException`` for: no state of it, not present (cancelled or completed), or its lease past."""
+    dto = peer.states.get(entry_id)
+    return dto is None or not present(dto) or int(lease_of(dto).get("expiresAtMillis", 0)) <= now_ms
+
+
+def _supersedes_live(entry_id: str, own: dict, live: list[Head], gone: set[str]) -> bool:
+    """Whether a version this own entry supersedes is still live, as Java's ``Refs.supersedesLive``: a live entry
+    whose root the own entry names as a base, with a lower seq (a later entry for the same root, a revert, supersedes
+    nothing of it). The own entry stays until it is gone, so a parent and its child owned by different writers go
+    parent first, and the parent never becomes a head again through a successor cancelled before it (PD-R-06). The
+    entries cancelled earlier in the same pass (``gone``) are no longer live."""
+    seq = next((h.seq for h in live if h.entry_id == entry_id), None)
+    base = set(own["base"])
+    return any(h.root in base and (seq is None or h.seq < seq) and h.entry_id not in gone for h in live)

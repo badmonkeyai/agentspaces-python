@@ -1,0 +1,7 @@
+{"$id": "urn:example:Bounds", "type": "object", "required": ["n"],
+ "properties": {"n": {"type": "number", "minimum": 1.0, "maximum": 2.5},
+                "i": {"type": "integer", "minimum": 0, "maximum": 10},
+                "w": {"type": "number", "minimum": 0, "maximum": 100.0},
+                "e": {"enum": [1.0, 2, "x"]}, "c": {"const": 3.0},
+                "big": {"type": "number", "maximum": 1e10},
+                "tags": {"type": "array", "minItems": 1, "items": {"type": "string", "maxLength": 8}}}}

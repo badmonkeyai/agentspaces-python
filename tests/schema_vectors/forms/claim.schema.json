@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:example:schema:Claim",
+  "title": "Claim",
+  "description": "An insurance claim.",
+  "type": "object",
+  "required": ["claimId", "amount", "reported"],
+  "additionalProperties": false,
+  "properties": {
+    "claimId": {"type": "string", "pattern": "^C-[0-9]+$", "minLength": 3},
+    "amount": {"type": "string", "format": "decimal", "x-precision": 12, "x-scale": 2},
+    "reported": {"type": "string", "format": "date"},
+    "updated": {"type": "string", "format": "date-time"},
+    "qty": {"type": "integer", "minimum": 0, "maximum": 10},
+    "score": {"type": "number"},
+    "open": {"type": "boolean"},
+    "status": {"enum": ["Intake", "Closed"]},
+    "note": {"type": ["string", "null"]}
+  }
+}

@@ -135,3 +135,27 @@ def test_a_head_two_forked_heads_merge_against_stays_until_a_merge_supersedes_it
         clock.advance(CANCEL_GRACE_MS)
         a.tick()
     assert not _head_entries(pa, base) and not _head_entries(pa, first), "the merge superseded both"
+
+
+def test_a_successor_cancelled_before_its_superseded_parent_leaves_no_parent_as_a_head():
+    """The order of cancels across owners (PD-R-03, PD-R-06; Java's CancelOrderTest): a writes P, b writes C over P
+    and D over C, and a sees P superseded a second after b sees C superseded, so b's grace on C ends first. C waits
+    while P, a version it supersedes, is live; cancelled first, it left P superseded through no live entry, a head
+    again on every member, which a then never cancelled."""
+    clock, (pa, a), (pb, b) = _pair()
+    p = a.map_ref("facts").swap(lambda m: m.assoc("base", "p")).root()
+    assert b.map_ref("facts").deref().to_dict() == {"base": "p"}
+    c = b.map_ref("facts").swap(lambda m: m.assoc("kc", "c")).root()
+    d = b.map_ref("facts").swap(lambda m: m.assoc("kd", "d")).root()
+    b.tick()  # b: C superseded at its swap
+    clock.advance(1_000)
+    a.tick()  # a: P superseded a second later
+    for _ in range(6):  # past both graces
+        clock.advance(CANCEL_GRACE_MS // 2)
+        b.tick()
+        a.tick()
+    for peer, pdt in ((pa, a), (pb, b)):
+        assert [h.root for h in pdt.map_ref("facts").heads()] == [d], "D alone, no superseded version a head again"
+        assert set(_head_entries(peer).values()) == {d}, "P and C are cancelled"
+        assert pdt.map_ref("facts").deref().to_dict() == {"base": "p", "kc": "c", "kd": "d"}
+    assert c != p
