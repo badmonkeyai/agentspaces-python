@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The canonical forms a Python peer holds (srad/a2ui-remix.md §6.8: Malli, Avro with L10, Iceberg
+"""The canonical forms a Python peer holds (SPEC §6.1a, "Canonical forms": Malli, Avro with its logical types, Iceberg
 and CSVW beside JSON Schema): every vector in ``schema_vectors/forms/`` digests, canonicalizes and maps
 to JSON Schema exactly as Java's ``SchemaForms`` does (``forms.json`` was written by Java), an Avro
 logical type reaches the digest, canonical EDN refuses what it must, and over the in-memory fleet a
@@ -87,7 +87,7 @@ def test_canonical_edn_refuses_what_is_not_edn():
 
 
 def test_a_document_too_deep_or_too_long_is_refused_cleanly():
-    """The reader's bounds (srad/a2ui-remix.md §10.37, S5; SPEC §6.1a), the same as Java's ``Edn``: a
+    """The reader's bounds (SPEC §6.1a), the same as Java's ``Edn``: a
     10,000-deep vector, a chain of discards and of tags as deep, and a document past 1 MiB are refused with
     ValueError, never a RecursionError; 64 levels read, 65 do not."""
     assert schema_forms.MAX_DEPTH == 64 and schema_forms.MAX_BYTES == 1_048_576

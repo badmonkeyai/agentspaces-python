@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Data cards and schema cards from Python (srad/a2ui-remix.md §6.3.5, §6.3.6 L5, §10.21):
+"""Data cards and schema cards from Python (SPEC §6.1a, "Schema cards and data cards"):
 the views parse as Java's do, ``accepts`` names a schema and moves the hash, the renderings
 are the bytes Java writes (``schema_vectors/``, written by ``SchemaRenderings`` and
 ``SchemaCards.digest`` of agentspaces-connect-core 0.8.0 over ``claim.schema.json``), and over
@@ -165,7 +165,7 @@ def test_a_forged_answer_and_an_unknown_canonical_form_are_findings():
     honest = SchemaCards(PeerCards(None), querier=lambda c, f: connect.canonical_json(ORDER))
     resolved = honest.verify(card)
     assert resolved is not None and resolved.checks and resolved.renderings[CANONICAL] == connect.canonical_json(ORDER)
-    parquet = "application/vnd.apache.parquet.schema"   # Parquet and Turtle stay Java's (srad/a2ui-remix.md §6.8)
+    parquet = "application/vnd.apache.parquet.schema"   # Parquet and Turtle stay Java's: unresolved here
     parquet_card = SchemaCard.card_of("zG", "zIssuer", 0, 3600, "Order", "", SchemaRef("urn:x", "1", "sha256:00"), parquet)
     assert honest.verify(parquet_card) is None
     assert "not a canonical form this reader holds" in honest.findings()[-1].detail
@@ -241,7 +241,7 @@ def test_a_python_host_serves_a_typed_asset_and_its_schema_cards_and_a_reader_re
         assert [f.kind for f in resolver.check(first.result, card, rogue_peer.identity.peer_id)] == ["issuer"]
 
         # a rogue publishes the same IRI and version under another digest, but serves no document: its card
-        # never verifies, so it raises no conflict (Java's T2, srad/a2ui-remix.md §10.38) and the host's card
+        # never verifies, so it raises no conflict (as in Java) and the host's card
         # resolves; a conflict between two verifying cards is test_schema_default_check.py's
         forged_ref = SchemaRef("urn:example:OrderV2", "2", connect.schema_digest({**ORDER_V2, "required": []}))
         rogue_peer.publish_ad(connect.ASSET_CARD_TYPE, SchemaCard.card_of(

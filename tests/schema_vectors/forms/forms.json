@@ -1,5 +1,5 @@
 {
-  "written" : "by agentspaces-connect-schemas' SchemaForms (Java) for srad/a2ui-remix.md §6.8; do not edit by hand",
+  "written" : "by agentspaces-connect-schemas' SchemaForms (Java) for the canonical forms of SPEC §6.1a; do not edit by hand",
   "vectors" : [ {
     "file" : "claim.malli.edn",
     "form" : "application/edn;profile=malli",

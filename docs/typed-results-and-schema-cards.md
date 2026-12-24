@@ -34,7 +34,7 @@ other = client.items(card, {"region": "eu"}, schema=SchemaRef("urn:example:Order
 other.result.errorCode                                   # "unknown-schema" when the provider cannot answer in it
 ```
 
-**The check is on by default** (srad/a2ui-remix.md §6.8, Phase C decision 2). `client.items(card, ...)` checks a typed
+**The check is on by default** (SPEC §6.1a, "Resolving and trust"). `client.items(card, ...)` checks a typed
 answer with `SchemaCards.check` (`schemas.checked`): the result entry's verified writer against the card's issuer, the
 schema against the card's `conformsTo`, the digest against a verified schema card, and each item against the schema
 (an aggregate's items are not checked as records). A result with an `issuer`, `not-declared` or `digest` finding is
@@ -138,7 +138,7 @@ canonical hash) is served by it. These rules match Java's `ConnectorRuntime`:
 - **Withdrawing.** `runtime.withdraw_results(asset)` (CC-L-09) cancels the asset's live answers and returns how many it
   cancelled. Call it on every change to the source, as a records provider does. The next query then reaches the
   source.
-- **A change while an answer is read** (srad/a2ui-remix.md §10.22). The runtime counts each asset's changes. It notes
+- **A change while an answer is read.** The runtime counts each asset's changes. It notes
   the count before it reads the source and checks it again after it has written and registered the answer. If the
   count moved, the answer withdraws itself and reads the source again, at most `ANSWER_RETRIES` (3) times.
 - **A change that keeps landing** (L12). After the last retry, the last answer stands for at most 2 s

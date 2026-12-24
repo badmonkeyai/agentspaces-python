@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The Python worker of the Java cross-language schema card test
-(agentspaces-connect-core ``SchemaCardsCrossLanguageTest``; srad/a2ui-remix.md
-§6.3.6 L5, §10.21). It dials a Java seed over tcp and joins by the founding.
+(agentspaces-connect-core ``SchemaCardsCrossLanguageTest``). It dials a Java seed over tcp and joins by the founding.
 
 ``read <asset>``: finds the asset's data card, queries typed items through it,
 resolves and verifies the schema card the result names by query to its issuer,
@@ -25,7 +24,7 @@ prints one JSON line.
 two JSON Schemas and publishes and answers their schema cards; prints ``up`` and
 stops on ``stop`` from stdin.
 
-The canonical forms (srad/a2ui-remix.md §6.8, agentspaces-connect-schemas'
+The canonical forms (SPEC §6.1a, "Canonical forms"; agentspaces-connect-schemas'
 ``SchemaFormsCrossLanguageTest``), each reading ``request.json`` in a directory the
 Java test writes (``vectors``: ``{file, form}``; ``schemas``: ``{name, iri, form, file}``):
 

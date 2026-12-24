@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Python's ``ConnectorRuntime`` withdraws its cached answers as Java's does (srad/a2ui-remix.md, review r3 P2 and
-P3; Java's ``ConnectorAnswerRaceTest``): ``withdraw_results`` (CC-L-09) cancels an asset's live answers; a change
+"""Python's ``ConnectorRuntime`` withdraws its cached answers as Java's does (Java's
+``ConnectorAnswerRaceTest``): ``withdraw_results`` (CC-L-09) cancels an asset's live answers; a change
 that lands while an answer is read makes the answer withdraw itself and read again (§10.22); a change that keeps
 landing leaves the last answer for at most 2 s (L12); and a query whose hash already has this runtime's live answer
 is served by it without running the provider again. The runtime's serve loop is not started: each test takes the

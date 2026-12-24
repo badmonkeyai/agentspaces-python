@@ -80,7 +80,7 @@ INVOKE_ERRORS = ("unknown-operation", "bad-params", "refused-scope", "target-err
 # lists the forms a provider answers beyond text rows, and the ops of a typed AssetChange.
 ITEMS = "items"
 RESULTS = "results"
-# Choosing a schema (srad/a2ui-remix.md §6.3.6 L4): the accepts entry's prefix and the refusal's code.
+# Choosing a schema (SPEC §6.1a, `accepts`): the accepts entry's prefix and the refusal's code.
 SCHEMA_ACCEPT = "schema:"
 UNKNOWN_SCHEMA = "unknown-schema"
 UPSERT, DELETE = "upsert", "delete"
@@ -536,7 +536,7 @@ class DataQueryClient:
         self.read_through = read_through
         self.cache_hits = 0   # fetches answered by a live space result, with no source execution
         self.queries_sent = 0  # fetches that wrote a query entry for a connector to execute
-        # srad/a2ui-remix.md §6.8, Phase C decision 2: typed results read through a card are checked by default
+        # typed results read through a card are checked by default (SPEC §6.1a, "Resolving and trust")
         self.check_schemas = check_schemas
         self.schema_timeout = schema_timeout
         self._schema_cards = schema_cards
@@ -602,11 +602,11 @@ class DataQueryClient:
         Given an asset name, it always asks for items. Read the answer with ``Fetched.items()``
         or ``Fetched.values()``, which read both forms.
 
-        ``schema`` names one of the data card's ``conformsTo`` schemas (srad/a2ui-remix.md §6.3.6
-        L4): the query names ``items`` and ``schema:<iri>@<version>`` in ``accepts``, and the
+        ``schema`` names one of the data card's ``conformsTo`` schemas (SPEC §6.1a):
+        the query names ``items`` and ``schema:<iri>@<version>`` in ``accepts``, and the
         provider answers in that schema or refuses with the ``errorCode`` ``unknown-schema``.
 
-        A typed answer is checked by default (srad/a2ui-remix.md §6.8, Phase C decision 2) with
+        A typed answer is checked by default (SPEC §6.1a, "Resolving and trust") with
         ``SchemaCards.check`` (``schemas.checked``): the result entry's verified writer against the card's
         issuer, the schema against the card's ``conformsTo``, the digest against a verified schema card,
         and each item against the schema (an aggregate's items are not checked as records). A result with

@@ -95,7 +95,7 @@ MAX_HINT_BYTES = 2048
 PEER_PREFIX = "peer:"
 AGENT_PREFIX = "agent:"
 DELEGATION_PREFIX = "delegation:"
-#: A person subject (srad/person-subject.md; SPEC §7.5a draft, 2026-12-20): ``person:`` and the SHA-256, in
+#: A person subject (SPEC §7.5a "Person subjects", draft, 2026-12-20): ``person:`` and the SHA-256, in
 #: lower-case hex, of the UTF-8 text ``issuer|sub``. Looked up only: a person never acts on the fabric.
 PERSON_PREFIX = "person:"
 #: The local name a peer-wide question is judged under: its peer and delegation subjects, never an agent's.
@@ -1669,8 +1669,8 @@ class WarrantsIndex:
         return out
 
     def person_roles(self, subject: str, now_ms: int) -> set:
-        """The roles a person holds now (Java's ``WarrantsIndex.personRoles``; srad/person-subject.md decisions 1 to
-        4): of the counted grant of its ``person:`` subject, when it is live, each role the counted book defines as a
+        """The roles a person holds now (Java's ``WarrantsIndex.personRoles``; SPEC §7.5a, "Person
+        subjects"): of the counted grant of its ``person:`` subject, when it is live, each role the counted book defines as a
         custom role carrying no permission. A lookup only: no agent, peer or delegation is judged under a person
         subject (``subjects_of``). Empty with no live grant or no counted book; ValueError for another subject."""
         if not is_person_subject(subject):
@@ -2222,7 +2222,7 @@ class Warrants:
         self.peer = peer
         mine = []
         for g in grants or ():
-            # a person: grant never rides the roles hint (srad/person-subject.md decision 3)
+            # a person: grant never rides the roles hint (SPEC §7.5a, "Person subjects")
             if g.verifies() and g not in mine and not is_person_subject(g.subject):
                 mine.append(g)
         mine.sort(key=RoleGrant.newest_key, reverse=True)
@@ -2792,7 +2792,7 @@ class Warrants:
     def grant(self, subject: str, roles, lifetime_ms: int = DEFAULT_GRANT_LIFETIME_MILLIS,
               agent_name: str = "python") -> RoleGrant:
         """Signs a grant and writes it into ``warrants`` under a lease that ends at its notAfter. A ``person:``
-        subject takes custom roles without permissions only (srad/person-subject.md decision 3); no roles revokes,
+        subject takes custom roles without permissions only (SPEC §7.5a, "Person subjects"); no roles revokes,
         and the revocation is kept until the grants it revokes would have expired (``revoke``)."""
         roles = list(roles)
         if is_person_subject(subject):

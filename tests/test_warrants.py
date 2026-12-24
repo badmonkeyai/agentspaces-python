@@ -174,7 +174,7 @@ def test_the_golden_file_holds_no_warrants_vector_this_suite_does_not_read():
 
 
 def test_the_person_grant_vector_decodes_verifies_and_re_encodes_byte_for_byte():
-    """srad/person-subject.md (SPEC §7.5a draft, 2026-12-20): the founder grants the custom role analyst to
+    """Person subjects (SPEC §7.5a draft, 2026-12-20): the founder grants the custom role analyst to
     ``person:<sha-256 of https://idp.example.org|ana>``; its case row says valid."""
     data = _bytes("warrants_role_grant_person_cbor")
     grant = w.RoleGrant.read(data)

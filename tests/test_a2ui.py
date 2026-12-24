@@ -216,7 +216,7 @@ def test_the_builders_hold_a_component_to_a2ui_one_point_zero():
 
 
 def test_version_three_carries_a_request_or_an_answer_and_older_versions_neither():
-    """srad/cards.md §8.7 slice 6.4: the chat's confirm block."""
+    """SPEC §6.1a.7: the chat's confirm block."""
     at = "2026-11-10T09:00:00Z"
     ask = {"invocationId": "inv-7", "question": "Refund 250?"}
     line = a2ui.chat_message(schemaVersion=3, id="m", key="leads", at=at, confirm=ask)

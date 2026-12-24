@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The canonical forms of a schema card a Python peer holds (SPEC §6.1a; srad/a2ui-remix.md
-§6.3.6 L2, L3 and §6.8 L10), the twins of agentspaces-connect-core's ``SchemaForms`` and
+"""The canonical forms of a schema card a Python peer holds (SPEC §6.1a, "Canonical forms";
+``REGISTRY.md`` §5), the twins of agentspaces-connect-core's ``SchemaForms`` and
 ``Edn`` and agentspaces-connect-schemas' ``AvroForm``, ``IcebergForm`` and ``CsvwForm``:
 
 - JSON Schema 2020-12 (``application/schema+json``): canonical JSON (RFC 8785);
@@ -53,7 +53,7 @@ CSVW = "application/csvm+json"
 
 # ------------------------------------------------------------------ EDN values
 
-# The reader's bounds (SPEC §6.1a, ``Edn.MAX_DEPTH`` and ``Edn.MAX_BYTES``; srad/a2ui-remix.md §10.37):
+# The reader's bounds (SPEC §6.1a, ``Edn.MAX_DEPTH`` and ``Edn.MAX_BYTES``):
 # a document past 1 MiB of UTF-8, or nested deeper than 64 levels (each list, vector, map, set, tagged
 # element and ``#_`` discard is a level), is refused with ValueError, never a RecursionError.
 MAX_DEPTH = 64

@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Data cards and schema cards from Python (SPEC §6.1a; srad/a2ui-remix.md §6.3.5
-and §6.3.6 L5), the twin of agentspaces-connect-core's ``DataCard``,
+"""Data cards and schema cards from Python (SPEC §6.1a, "Schema cards and data
+cards"), the twin of agentspaces-connect-core's ``DataCard``,
 ``SchemaCard``, ``SchemaCards`` and ``ConnectorRuntime``:
 
 - ``DataCard``, the view of a data asset's AssetCard: ``conformsTo`` lists zero
@@ -33,7 +33,7 @@ and §6.3.6 L5), the twin of agentspaces-connect-core's ``DataCard``,
 
 A Python peer holds the canonical forms JSON Schema, Malli (canonical EDN), Avro (the
 Parsing Canonical Form with logical types kept), Iceberg and CSVW (canonical JSON), with
-Java's digests and Java's JSON Schema mappings (``schema_forms``, srad/a2ui-remix.md §6.8):
+Java's digests and Java's JSON Schema mappings (``schema_forms``; SPEC §6.1a, "Canonical forms"):
 it verifies a card in any of them and checks items through the JSON Schema it maps to, and
 a host publishes a ``Schema`` in any of them. A card whose canonical form is Parquet or
 Turtle is ``unresolved`` here, as on a Java peer whose classpath lacks the form, and its
@@ -443,7 +443,7 @@ class SchemaCards:
         """The cards to try: those of the reference's digest, or, with no digest named, all of them unless the
         group publishes the IRI and version under two digests (a conflict, reported once; then None).
 
-        Java's T2 (srad/a2ui-remix.md §10.38): the digests counted are those of the cards live now (the ones
+        As in Java's ``SchemaCards``, the digests counted are those of the cards live now (the ones
         ``cards`` lists, which lapse with their leases), and only those whose card verifies, judged again on each
         resolve. A conflict clears once the stale card lapses (and is reported again if it returns), and an
         unreadable or forged card of a trusted issuer raises no conflict of its own."""
@@ -709,8 +709,8 @@ UNTRUSTED_RESULT = "untrusted-result"
 
 def checked(resolver: "SchemaCards", result: DataResult, card: dict | None, writer: str | None,
             parameters: dict | None = None) -> tuple[DataResult, list]:
-    """A typed result as a reader's default check leaves it (srad/a2ui-remix.md §6.8, Phase C decision 2), the rule
-    of the feed's ``AssetBindings.checked``: ``SchemaCards.check`` with the result entry's verified writer as the
+    """A typed result as a reader's default check leaves it (SPEC §6.1a, "Resolving and trust"), the rule
+    every reader of typed results applies: ``SchemaCards.check`` with the result entry's verified writer as the
     issuer, the queried card as the data card, and an aggregate's items not checked as records. A result with an
     ``issuer``, ``not-declared`` or ``digest`` finding is refused whole (no items, ``errorCode`` ``untrusted-result``);
     an item with a ``schema`` finding is left out and the others stand; ``unresolved`` stands. A text-row result, a
@@ -1307,9 +1307,9 @@ class Change:
 
 _LOG = logging.getLogger(__name__)
 
-# srad/a2ui-remix.md §10.22: how many times a query is answered again when its asset changed while it was answered
+# How many times a query is answered again when its asset changed while it was answered
 ANSWER_RETRIES = 3
-# srad/a2ui-remix.md §6.8 L12: the longest lease of the answer that stands after ANSWER_RETRIES, when its asset changed
+# The longest lease of the answer that stands after ANSWER_RETRIES, when its asset changed
 # while each answer was read; a burst of changes then leaves no stale answer beyond it
 CAPPED_ANSWER_LEASE_MS = 2_000
 
@@ -1319,7 +1319,7 @@ class ConnectorRuntime:
     ads stream, refreshed at half their TTL, takes each ``DataQuery`` for its assets from the data space,
     drops one whose hash is forged, and answers with typed items when the asker accepts them and the
     provider answers typed, text rows otherwise. ``accepts`` may name one of the data card's
-    ``conformsTo`` schemas as ``schema:<iri>@<version>`` (srad/a2ui-remix.md §6.3.6 L4): the answer is in
+    ``conformsTo`` schemas as ``schema:<iri>@<version>`` (SPEC §6.1a): the answer is in
     that schema, or a refusal with ``unknown-schema``, and an unlisted schema is refused before the
     provider runs.
 
@@ -1327,12 +1327,12 @@ class ConnectorRuntime:
     without running the provider again (pull once); a result another peer wrote never counts. Each answer is
     registered under its asset, so ``withdraw_results(asset)`` (CC-L-09), which a records provider calls on every
     change, cancels the asset's live answers and the next query reaches the source. A change that lands while an
-    answer is read (srad/a2ui-remix.md §10.22) makes the answer withdraw itself and read again, at most
-    ``ANSWER_RETRIES`` times; then the last answer stands for at most 2 s (L12, ``CAPPED_ANSWER_LEASE_MS``), with one
+    answer is read makes the answer withdraw itself and read again, at most
+    ``ANSWER_RETRIES`` times; then the last answer stands for at most 2 s (``CAPPED_ANSWER_LEASE_MS``), with one
     warning.
 
-    It answers ``AssetInvocation``s (SPEC annex F) from the task space as Java does (srad/a2ui-remix.md
-    §6.8): an operation the card's ``invoke-ops`` does not list is refused (``unknown-operation``), a
+    It answers ``AssetInvocation``s (SPEC annex F) from the task space as Java
+    does: an operation the card's ``invoke-ops`` does not list is refused (``unknown-operation``), a
     requester the ``authorizer`` refuses is refused (``refused-scope``), an operation whose card names a
     desk in ``hitl.<op>`` runs only with that desk's approval (the ``approval_gate``, SPEC §6.1a
     conventions); otherwise it runs once while its claim is renewed at half its lease, its result is
@@ -1807,7 +1807,7 @@ class TypedProvider:
 
 
 class ConnectorHost:
-    """A Python connector host (bma ConnectorHost's shape): one ``ConnectorRuntime`` for the provider,
+    """A Python connector host (a platform connector host's shape): one ``ConnectorRuntime`` for the provider,
     and, when the provider has ``schemas()``, a second one named ``<name>-schemas`` on the same peer and
     data space over a ``SchemaServer``, which publishes and answers the schema cards of its typed
     assets. ``close()`` stops both."""

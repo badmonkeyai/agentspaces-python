@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The default digest check and the conflict state (srad/a2ui-remix.md §6.8, Phase C decision 2; §10.38 T2 and T5,
-ported). ``DataQueryClient.items`` through a card checks a typed result with ``SchemaCards.check`` by default: a
+"""The default digest check and the conflict state (SPEC §6.1a, "Resolving and trust"; Java's conflict and
+digest-reuse rules, ported). ``DataQueryClient.items`` through a card checks a typed result with ``SchemaCards.check`` by default: a
 result whose digest no verified schema card publishes is refused, an item that fails its schema is left out, and
 ``check=False`` (or ``check_schemas=False``) opts out. ``SchemaCards`` counts the digests of the cards live now
 whose documents verify, so a conflict clears once the stale card lapses, and an unreadable card raises none. No

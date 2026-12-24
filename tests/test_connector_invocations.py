@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Python's ``ConnectorRuntime`` answers ``AssetInvocation``s and pushes ``AssetChange``s as Java's
-does (srad/a2ui-remix.md §6.8, release 2 deferred items): an operation runs once per invocation id
+does (SPEC annex F): an operation runs once per invocation id
 and a retry is answered from memory; an operation its card does not list, or a requester the
 authorizer refuses, is refused before the provider runs; an operation whose card names a desk in
 ``hitl.<op>`` runs only with that desk's approval, used once, for these arguments, while valid; the
