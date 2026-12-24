@@ -1,0 +1,47 @@
+# Platform-only design documents: rule B (owner, 2026-12-22).
+#
+# The open repositories' public text (source comments and doc comments, docs, READMEs, CHANGELOGs and the data
+# files that ship) holds no path to a platform-only design document and no platform name. A repository may still
+# cite the open design documents of its own features. Say what a rule is for and why, or cite a SPEC section.
+#
+# One platform-only document name per line; any `bma-*` document name counts too. A reference is `srad/` and a
+# listed name, or a listed name followed by `.md`, `.html` or `§`, or `a2ui-remix` anywhere. The public-text test
+# beside this file reads the list and refuses every reference and every platform name it finds.
+4cardquickstart
+a2ui-remix
+a2ui-remix-parity-notes
+approval-on-administration
+asset-catalog
+author-example
+bundled-app-cards
+card-deployer
+CardBuilders
+cards
+cards-owner-actions
+connector-packages
+console-first-answer
+fit-cross-module
+goal-prompted-agent
+graph-communities
+history-archive
+hitl
+https-front-ends
+kismet-life-patterns
+kismet-single-jvm
+kismet-watch-2
+mcp-auth
+mesh
+model-market-huggingface
+monkeyspaces
+navdocs-desk
+person-subject
+planner-prompted-agent
+reasoning-models
+rtc-appcards
+seamless-setup
+SFS
+sub-agents
+trusted-cas
+warranted-space-opening
+EVOLUTION-SPACES
+ENTERPRISE-IMPL-PLAN
